@@ -94,10 +94,10 @@ describe("run --no-wait output modes", () => {
     )) as typeof fetch
   })
 
-  test("ordinary mode prints the queued notice and the job id", async () => {
+  test("ordinary mode prints only the job id", async () => {
     const captured = capture()
     try { expect(await run(["nginx", "--no-wait"])).toBe(0) } finally { captured.restore() }
-    expect(captured.stdout).toEqual(["Queued deploy j1.", "j1"])
+    expect(captured.stdout).toEqual(["j1"])
   })
 
   test("quiet suppresses both lines", async () => {
@@ -111,7 +111,30 @@ describe("run --no-wait output modes", () => {
     process.env.VELA_OUTPUT_JSON = "1"
     const captured = capture()
     try { expect(await run(["nginx", "--no-wait"])).toBe(0) } finally { captured.restore() }
-    const emitted = captured.stdout.map((line) => JSON.parse(line))
-    expect(emitted[emitted.length - 1]).toEqual({ job_id: "j1", status: "in_progress" })
+    expect(captured.stdout.length).toBe(1)
+    expect(JSON.parse(captured.stdout[0])).toEqual({ job_id: "j1", status: "in_progress" })
+  })
+})
+
+describe("run waiting mode output", () => {
+  beforeEach(() => {
+    process.env.VELA_CONFIG = ""
+    process.env.VELA_TOKEN = "pat_test"
+    clearOutputModes()
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const payload = init?.method === "POST"
+        ? { job_id: "j1", status: "in_progress" }
+        : [{ job_id: "j1", status: "succeeded", phase: "done", name: "web" }]
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })
+    }) as typeof fetch
+  })
+
+  test("ordinary mode prints the queued notice, progress, and success line", async () => {
+    const captured = capture()
+    try { expect(await run(["nginx"])).toBe(0) } finally { captured.restore() }
+    expect(captured.stdout).toEqual(["Queued deploy j1.", "[done]", "Deployed web."])
   })
 })
