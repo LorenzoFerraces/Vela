@@ -118,11 +118,15 @@ export async function run(argv: string[]): Promise<number> {
 
   const config = requireToken(resolveConfig({}))
   const accepted = await request<RunAccepted>(config, "POST", "/containers/run", body)
-  const queued = `Queued deploy ${accepted.job_id}.`
-  emit(queued, () => queued)
   if (values["no-wait"]) {
     emit(accepted, () => accepted.job_id)
     return 0
+  }
+  const queued = `Queued deploy ${accepted.job_id}.`
+  if (process.env.VELA_OUTPUT_JSON === "1") {
+    if (process.env.VELA_OUTPUT_QUIET !== "1") console.error(queued)
+  } else {
+    emit(queued, () => queued)
   }
   const job = await waitForJob(config, accepted.job_id)
 
