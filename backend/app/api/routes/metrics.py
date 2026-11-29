@@ -408,12 +408,12 @@ async def get_showback(
     orchestrator: Annotated[ContainerOrchestrator, Depends(get_orchestrator)],
 ) -> ShowbackSummary:
     """Raw resource-time for every team the caller can see, scoped to access."""
-    now = datetime.now(UTC)
-    start = now - timedelta(days=30)
+    month = datetime.now(UTC).strftime("%Y-%m")
+    start, end = _month_bounds(month)
     return ShowbackSummary(
-        month=start.strftime("%Y-%m"),
+        month=month,
         teams=await _showback_teams(
-            session, orchestrator, current_user, start=start, end=now
+            session, orchestrator, current_user, start=start, end=end
         ),
     )
 

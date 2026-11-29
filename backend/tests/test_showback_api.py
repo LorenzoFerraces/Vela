@@ -296,6 +296,49 @@ def test_export_aggregates_only_requested_month(
     assert float(rows[0][1]) == pytest.approx(0.5 * METRICS_INTERVAL_SECONDS)
 
 
+def test_showback_dashboard_month_matches_export_window(
+    api_client: TestClient,
+    db_session_factory,
+    fake_orchestrator: FakeContainerOrchestrator,
+    seeded_user: User,
+) -> None:
+    """The dashboard label must describe the window it aggregates, and match export."""
+    async def project_id() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            project = await session.get(Project, user.personal_project_id)
+            project.name = "Month Team"
+            await session.commit()
+            return user.personal_project_id
+
+    caller_project_id = asyncio.run(project_id())
+    now = datetime.now(UTC)
+    previous_month = now.replace(
+        day=1, hour=0, minute=0, second=0, microsecond=0
+    ) - timedelta(hours=1)
+    _seed_metric(db_session_factory, "cid-month", when=now)
+    _seed_metric(db_session_factory, "cid-month", when=previous_month)
+    _seed_team_container(
+        fake_orchestrator, "cid-month", seeded_user.id, caller_project_id
+    )
+
+    month = datetime.now(UTC).strftime("%Y-%m")
+    summary = api_client.get("/api/metrics/showback").json()
+    assert summary["month"] == month
+    dashboard_team = next(
+        team for team in summary["teams"] if team["team_name"] == "Month Team"
+    )
+    assert dashboard_team["cpu_seconds"] == pytest.approx(
+        0.5 * METRICS_INTERVAL_SECONDS
+    )
+
+    response = api_client.get(f"/api/metrics/showback/export?month={month}")
+    assert response.status_code == 200
+    export_rows = [line.split(",") for line in response.text.splitlines()[1:]]
+    export_team = next(row for row in export_rows if row[0] == "Month Team")
+    assert float(export_team[1]) == pytest.approx(0.5 * METRICS_INTERVAL_SECONDS)
+
+
 def test_export_rejects_months_outside_retention(api_client: TestClient) -> None:
     for month in ("2000-01", "2099-01"):
         response = api_client.get(f"/api/metrics/showback/export?month={month}")
