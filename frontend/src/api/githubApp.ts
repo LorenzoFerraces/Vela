@@ -64,6 +64,26 @@ export const setWebhookConfig = (
     body,
   )
 
+export interface InstallationLinkPublic {
+  project_id: string
+  installation_id: string
+  account_login: string | null
+}
+
+export interface InstallationLinkUpdate {
+  installation_id: string
+  account_login?: string | null
+}
+
+export const setInstallationLink = (
+  projectId: string,
+  body: InstallationLinkUpdate,
+) =>
+  apiPut<InstallationLinkPublic, InstallationLinkUpdate>(
+    `/api/projects/${projectId}/github-webhook/installation`,
+    body,
+  )
+
 export const listWebhookDeliveries = (projectId: string) =>
   apiGet<WebhookDeliveryPublic[]>(
     `/api/projects/${projectId}/github-webhook/deliveries`,
