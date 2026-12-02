@@ -179,7 +179,7 @@ def test_webhook_creates_preview_and_teardown_closes_it(
     project_id = uuid.uuid4()
     _stub_preview_worker(monkeypatch)
     _seed_webhook(db_session_factory, project_id, seeded_user.id)
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     payload, body = _pr_payload("opened", "deadbeefcafe", "feature")
     assert api_client.post(
         url, content=body, headers=_headers(payload, "pull_request", "pr-open")
@@ -220,7 +220,7 @@ def test_webhook_deploys_pr_head_with_installation_token(
 
     payload, body = _pr_payload("opened", "deadbeefcafe", "feature/payments")
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=body,
         headers=_headers(payload, "pull_request", "pr-token-open"),
     ).json()["status"] == "received"
@@ -384,7 +384,7 @@ def test_synchronize_previews_teardown_then_redeploy(
     monkeypatch.setattr(fake_orchestrator, "remove", spy_remove)
     payload, body = _pr_payload("synchronize", "newsha456", "feature/new")
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=body,
         headers=_headers(payload, "pull_request", "pr-sync"),
     ).json()["status"] == "received"
@@ -498,7 +498,7 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
     _seed_webhook(db_session_factory, project_id, seeded_user.id)
     opened, opened_body = _pr_payload("opened", "deadbeefcafe", "feature")
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=opened_body,
         headers=_headers(opened, "pull_request", "pr-e2e-open"),
     ).json()["status"] == "received"
@@ -524,7 +524,7 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
 
     closed, closed_body = _pr_payload("closed", "deadbeefcafe", "feature")
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=closed_body,
         headers=_headers(closed, "pull_request", "pr-e2e-close"),
     ).json()["status"] == "received"
@@ -542,7 +542,7 @@ def test_preview_without_app_link_fails_gracefully(
     payload, body = _pr_payload("opened", "aaaabbbbcccc", "feature")
     delivery_id = "pr-no-app-link"
     response = api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=body,
         headers=_headers(payload, "pull_request", delivery_id),
     )
@@ -700,7 +700,7 @@ def test_token_network_failure_allows_same_delivery_retry(
     _seed_webhook(db_session_factory, project_id, seeded_user.id)
     payload, body = _pr_payload("opened", "aaaabbbbcccc", "feature")
     headers = _headers(payload, "pull_request", "pr-retry-same-id")
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
 
     first = api_client.post(url, content=body, headers=headers)
     assert first.status_code == 503
@@ -749,7 +749,7 @@ def test_preview_quota_gate_fails_row_without_spawning(
     payload, body = _pr_payload("opened", "ddddeeeeffff", "feature")
     delivery_id = "pr-over-quota"
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=body,
         headers=_headers(payload, "pull_request", delivery_id),
     ).json() == {"status": "failed"}
@@ -804,7 +804,7 @@ def test_preview_storage_quota_gate_fails_row_without_spawning(
     payload, body = _pr_payload("opened", "eeeeffff0000", "feature")
     delivery_id = "pr-storage-quota"
     assert api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=body,
         headers=_headers(payload, "pull_request", delivery_id),
     ).json() == {"status": "failed"}
