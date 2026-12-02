@@ -1,7 +1,7 @@
 ﻿# GitHub webhook demultiplexing design
 
 - Date: 2026-12-02
-- Status: design approved, awaiting implementation plan
+- Status: implemented
 - Scope: `feat/full-platform-features` worktree (`C:\Users\lolo\.local\share\opencode\worktree\ab1b01\full-platform-features`)
 
 ## Context
@@ -24,7 +24,10 @@ its own database, encrypted with `VELA_TOKEN_ENCRYPTION_KEY`.
    the same rollout window.
 2. Resolve the project from `installation.id` via `GitHubAppInstallationId`,
    then verify `repository.full_name` against that project's
-   `GitHubWebhookConfig`.
+   `GitHubWebhookConfig`. Because one installation serves many projects,
+   exactly one config must match `(installation, repo)`; zero or several
+   matches are ignored. Legacy payloads without an `installation` object fall
+   back to a unique match on `repo_full_name` alone.
 3. Cache installation tokens in-process, keyed by installation ID, with a
    30-second expiry skew. No lock and no new dependency.
 4. No database migration.
@@ -54,19 +57,22 @@ New handler order:
    `X-GitHub-Event` (unchanged L87-90).
 2. Load global `GitHubAppInstall` and verify HMAC with its decrypted webhook
    secret (unchanged L91-97).
-3. Validate `X-GitHub-Hook-Installation-Target-Type == "integration"` and
-   `X-GitHub-Hook-Installation-Target-ID == install.app_id`; reject a mismatch
-   with 400.
+3. Validate `X-GitHub-Hook-Installation-Target-Type` and
+   `X-GitHub-Hook-Installation-Target-ID`. Missing headers are tolerated
+   (older deliveries omit them); a present pair that does not equal
+   `("integration", install.app_id)` is rejected with 400.
 4. Parse JSON with `.get()` for every field. L114 and L129 currently index
    `body["repository"]["full_name"]` directly and would raise on `ping` or
    installation events.
 5. Resolve project:
    - `installation_id = str(body.get("installation", {}).get("id") or "")`
-   - Load `GitHubAppInstallationId` by `installation_id` and
-     `app_install_id == install.id`; no row means return `{"status":"ignored"}`.
-   - Load `GitHubWebhookConfig` by the resolved `project_id`, requiring
+   - Join `GitHubAppInstallationId` (`app_install_id == install.id`,
+     `installation_id`) to `GitHubWebhookConfig` on `project_id`, requiring
      `repo_full_name == body.get("repository", {}).get("full_name")` and
-     `enabled=True`; no row means `{"status":"ignored"}`.
+     `enabled=True`. Exactly one row resolves the project; zero or several
+     mean `{"status":"ignored"}`.
+   - Without an `installation` object, resolve a legacy delivery by a unique
+     enabled `repo_full_name` match; ambiguous or missing means ignored.
 6. Dedup by `X-GitHub-Delivery` against `GitHubWebhookDelivery.delivery_id`.
    This moves after resolution because the delivery row has a NOT NULL
    `project_id` FK (L161-179). Existing hit returns `{"status":"duplicate"}`.
@@ -146,10 +152,9 @@ window to operators; do not attempt automatic migration of App settings.
 
 ## Risks / open items
 
-- GitHub App target headers are sent on App-level webhook deliveries; if a
-  delivery arrives without them, the strict check returns 400. Verify against
-  a real delivery during implementation and relax only if GitHub omits them
-  for a subscribed event.
+- GitHub App target headers are sent on App-level webhook deliveries, but a
+  delivery without them is accepted rather than rejected; only a present
+  mismatching pair returns 400.
 - Installation IDs must be entered per project in the UI before the first
   delivery arrives; otherwise deliveries are ignored. Consider a follow-up
   to surface that state in the settings card.
