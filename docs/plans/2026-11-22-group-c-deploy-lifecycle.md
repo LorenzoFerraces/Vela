@@ -819,6 +819,10 @@ async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> st
 
 - [ ] **Step 4: Implement the webhook receiver** in `backend/app/api/routes/webhooks.py`
 
+> Historical: the per-project receiver below is superseded by the single-endpoint design in
+> `docs/specs/2026-12-02-github-webhook-demux-design.md` (`POST /webhooks/github`, project resolved
+> from the installation and repository). Keep the snippet for history only.
+
 ```python
 router = APIRouter()
 

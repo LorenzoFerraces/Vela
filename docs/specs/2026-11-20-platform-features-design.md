@@ -118,7 +118,7 @@ Order within group: F14 first, then F13 and F15; F10 last.
 ### F15 — Git webhooks / push-to-deploy via GitHub App
 
 - Use a GitHub App installation as the integration model: store the App id, encrypted private key and webhook secret; track installation ids per project; derive short-lived installation access tokens for deploys.
-- Single webhook endpoint that verifies the HMAC and resolves the owning project from `installation.id` and `repository.full_name`. The GitHub App Payload URL is `https://<instance-host>/webhooks/github`; local testing forwards a public URL to `http://127.0.0.1:8000/webhooks/github`.
+- Single webhook endpoint that verifies the HMAC and resolves the owning project from `installation.id` and `repository.full_name`. The GitHub App Payload URL is `https://<instance-host>/webhooks/github`; local testing forwards a public URL to `http://127.0.0.1:8000/webhooks/github` (smee, ngrok or a tunnel).
 - Replay protection: signature verification over the raw body plus per-delivery-id dedup (unique constraint), with a server-side freshness check on `received_at`, mirroring the existing alert-dedup pattern.
 - Branch filters per project; trigger a deploy that reuses the Git-source pipeline, using the installation token for private-repo clones (no PAT in the deploy form).
 - Surface webhook delivery history in the UI.
