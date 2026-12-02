@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import time
 import uuid
+from datetime import datetime
 
 import httpx
 import jwt
@@ -15,6 +16,26 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import GitHubAppNotConfiguredError
 from app.core.security.secrets import decrypt_secret
 from app.db.models import GitHubAppInstall, GitHubAppInstallationId
+
+_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+
+
+def _clear_token_cache() -> None:
+    """Drop cached installation tokens (tests and credential rotation)."""
+    _TOKEN_CACHE.clear()
+
+
+def verify_installation_target(
+    target_type: str | None, target_id: str | None, app_id: str
+) -> bool:
+    """Reject App-level deliveries aimed at a different GitHub App.
+
+    Missing headers are tolerated: they are not a mismatch, and older
+    deliveries do not send them.
+    """
+    if target_type is None and target_id is None:
+        return True
+    return target_type == "integration" and target_id == app_id
 
 
 def verify_github_signature(
@@ -47,6 +68,10 @@ async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> st
         raise GitHubAppNotConfiguredError(
             "No GitHub App installation is linked to this project"
         )
+    cached = _TOKEN_CACHE.get(mapping.installation_id)
+    if cached is not None and cached[1] - 30 > time.time():
+        return cached[0]
+
     now = int(time.time())
     assertion = jwt.encode(
         {"iat": now - 60, "exp": now + 540, "iss": install.app_id},
@@ -63,4 +88,15 @@ async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> st
             },
         )
         response.raise_for_status()
-        return str(response.json()["token"])
+        payload = response.json()
+    token = str(payload["token"])
+    expires_at = time.time() + 3600
+    raw_expiry = payload.get("expires_at")
+    if isinstance(raw_expiry, str):
+        try:
+            expires_at = datetime.fromisoformat(raw_expiry).timestamp()
+        except ValueError:
+            pass
+    # ponytail: per-process dict, no lock; duplicate mints under a burst are harmless.
+    _TOKEN_CACHE[mapping.installation_id] = (token, expires_at)
+    return token
