@@ -79,30 +79,39 @@ async def _resolve_webhook_config(
     """Find the enabled project config for this App-level delivery."""
     repo_full_name = str((body.get("repository") or {}).get("full_name") or "")
     if repo_full_name == "":
+        logger.info("Ignoring GitHub delivery with no repository full name")
         return None
     installation_id = str((body.get("installation") or {}).get("id") or "")
     if installation_id:
-        mapping = (
+        # An installation is per GitHub account, so several projects may share
+        # one installation ID. Only a unique (installation, repo) match resolves.
+        matches = (
             await session.execute(
-                select(GitHubAppInstallationId).where(
+                select(GitHubWebhookConfig)
+                .join(
+                    GitHubAppInstallationId,
+                    GitHubAppInstallationId.project_id
+                    == GitHubWebhookConfig.project_id,
+                )
+                .where(
                     GitHubAppInstallationId.app_install_id == install.id,
                     GitHubAppInstallationId.installation_id == installation_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if mapping is None:
-            return None
-        return (
-            await session.execute(
-                select(GitHubWebhookConfig).where(
-                    GitHubWebhookConfig.project_id == mapping.project_id,
                     GitHubWebhookConfig.repo_full_name == repo_full_name,
                     GitHubWebhookConfig.enabled.is_(True),
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars().all()
+        if len(matches) == 1:
+            return matches[0]
+        logger.info(
+            "Ignoring GitHub delivery for installation %s repo %s: %d matching configs",
+            installation_id,
+            repo_full_name,
+            len(matches),
+        )
+        return None
     # ponytail: legacy payloads without an installation resolve by unique repo.
-    rows = (
+    legacy_rows = (
         await session.execute(
             select(GitHubWebhookConfig).where(
                 GitHubWebhookConfig.repo_full_name == repo_full_name,
@@ -110,7 +119,14 @@ async def _resolve_webhook_config(
             )
         )
     ).scalars().all()
-    return rows[0] if len(rows) == 1 else None
+    if len(legacy_rows) == 1:
+        return legacy_rows[0]
+    logger.info(
+        "Ignoring legacy GitHub delivery for repo %s: %d matching configs",
+        repo_full_name,
+        len(legacy_rows),
+    )
+    return None
 
 
 @router.post("/webhooks/github", response_model=None)
@@ -200,7 +216,7 @@ async def github_webhook(
                 # without a committed delivery deduping the retry away.
                 return JSONResponse(
                     status_code=503,
-                    content={"status": "failed", "detail": f"GitHub token unavailable: {exc}"},
+                    content={"status": "failed", "detail": "GitHub token unavailable"},
                 )
 
     delivery = GitHubWebhookDelivery(

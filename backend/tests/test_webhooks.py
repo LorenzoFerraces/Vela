@@ -845,3 +845,167 @@ def test_webhook_without_installation_or_repository_is_ignored(
     )
     assert response.status_code == 200
     assert response.json() == {"status": "ignored"}
+
+
+def _seed_shared_installation(
+    db_session_factory,
+    projects: list[tuple[uuid.UUID, str, bool]],
+    installation_id: str = "987",
+) -> None:
+    """Seed one App install serving several projects under one installation ID."""
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="123",
+                private_key_encrypted=encrypt_secret("pem"),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            for project_id, repo_full_name, enabled in projects:
+                session.add(
+                    GitHubAppInstallationId(
+                        app_install_id=install.id,
+                        project_id=project_id,
+                        installation_id=installation_id,
+                    )
+                )
+                session.add(
+                    GitHubWebhookConfig(
+                        project_id=project_id,
+                        repo_full_name=repo_full_name,
+                        enabled=enabled,
+                        branch_filters=[],
+                        preview_enabled=False,
+                        preview_ttl_seconds=3600,
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(seed())
+
+
+def _post_ping(
+    api_client: TestClient,
+    delivery_id: str,
+    repo_full_name: str,
+    installation_id: int | None = 987,
+):
+    payload: dict = {"repository": {"full_name": repo_full_name}}
+    if installation_id is not None:
+        payload["installation"] = {"id": installation_id}
+    return api_client.post(
+        "/webhooks/github",
+        content=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=_headers(payload, "hook-secret", delivery_id, event="ping"),
+    )
+
+
+def _landed_deliveries(db_session_factory, delivery_ids: list[str]) -> list:
+    import asyncio
+
+    from app.db.models import GitHubWebhookDelivery
+
+    async def fetch():
+        async with db_session_factory() as session:
+            return (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id.in_(delivery_ids)
+                    )
+                )
+            ).scalars().all()
+
+    return asyncio.run(fetch())
+
+
+def test_webhook_resolves_repo_per_project_under_shared_installation(
+    api_client, db_session_factory
+) -> None:
+    project_a, project_b = uuid.uuid4(), uuid.uuid4()
+    _seed_shared_installation(
+        db_session_factory,
+        [(project_a, "org/alpha", True), (project_b, "org/beta", True)],
+    )
+    assert _post_ping(api_client, "d-shared-a", "org/alpha").json() == {
+        "status": "received"
+    }
+    assert _post_ping(api_client, "d-shared-b", "org/beta").json() == {
+        "status": "received"
+    }
+    landed = {
+        row.delivery_id: row.project_id
+        for row in _landed_deliveries(
+            db_session_factory, ["d-shared-a", "d-shared-b"]
+        )
+    }
+    assert landed == {"d-shared-a": project_a, "d-shared-b": project_b}
+
+
+def test_webhook_ignores_ambiguous_installation_repo_match(
+    api_client, db_session_factory
+) -> None:
+    _seed_shared_installation(
+        db_session_factory,
+        [(uuid.uuid4(), "org/repo", True), (uuid.uuid4(), "org/repo", True)],
+    )
+    response = _post_ping(api_client, "d-ambiguous", "org/repo")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-ambiguous"]) == []
+
+
+def test_webhook_ignores_disabled_project_config_with_mapping(
+    api_client, db_session_factory
+) -> None:
+    _seed_shared_installation(
+        db_session_factory, [(uuid.uuid4(), "org/repo", False)]
+    )
+    response = _post_ping(api_client, "d-disabled", "org/repo")
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-disabled"]) == []
+
+
+def test_webhook_ignores_ambiguous_legacy_repo_match(
+    api_client, db_session_factory
+) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookConfig
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            for _ in range(2):
+                session.add(
+                    GitHubWebhookConfig(
+                        project_id=uuid.uuid4(),
+                        repo_full_name="org/repo",
+                        enabled=True,
+                        branch_filters=[],
+                        preview_enabled=False,
+                        preview_ttl_seconds=3600,
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(seed())
+    response = _post_ping(api_client, "d-legacy-ambiguous", "org/repo", installation_id=None)
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-legacy-ambiguous"]) == []
