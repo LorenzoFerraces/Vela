@@ -3,6 +3,7 @@ import {
   formatApiError,
   getWebhookConfig,
   listWebhookDeliveries,
+  setInstallationLink,
   setWebhookConfig,
   type WebhookDeliveryPublic,
 } from '../../api/client'
@@ -16,6 +17,7 @@ type Props = {
 
 type FormState = {
   repo: string
+  installationId: string
   branchFilters: string
   enabled: boolean
   previewEnabled: boolean
@@ -24,6 +26,7 @@ type FormState = {
 
 const initialForm: FormState = {
   repo: '',
+  installationId: '',
   branchFilters: '',
   enabled: false,
   previewEnabled: false,
@@ -58,6 +61,7 @@ export default function WebhookSettings({ projectId }: Props) {
         if (cancelled) return
         setForm({
           repo: config.repo_full_name ?? '',
+          installationId: '',
           branchFilters: config.branch_filters.join(', '),
           enabled: config.enabled,
           previewEnabled: config.preview_enabled,
@@ -112,6 +116,10 @@ export default function WebhookSettings({ projectId }: Props) {
         preview_enabled: form.previewEnabled,
         preview_ttl_seconds: ttl,
       })
+      const installationId = form.installationId.trim()
+      if (installationId !== '') {
+        await setInstallationLink(projectId, { installation_id: installationId })
+      }
       setSaved(true)
     } catch (saveError: unknown) {
       setError(formatApiError(saveError))
@@ -167,6 +175,16 @@ export default function WebhookSettings({ projectId }: Props) {
                 disabled={busy}
                 placeholder="org/repo"
                 onChange={(event) => update('repo', event.target.value)}
+              />
+            </label>
+            <label className="teams-page__field teams-page__field--grow">
+              Installation ID
+              <input
+                className="teams-page__input"
+                value={form.installationId}
+                disabled={busy}
+                placeholder="GitHub App installation ID"
+                onChange={(event) => update('installationId', event.target.value)}
               />
             </label>
             <label className="teams-page__field teams-page__field--grow">
