@@ -15,13 +15,15 @@ from sqlalchemy import select
 from app.db.models import User
 
 
-def _headers(payload: dict, secret: str, delivery_id: str) -> dict[str, str]:
+def _headers(
+    payload: dict, secret: str, delivery_id: str, event: str = "push"
+) -> dict[str, str]:
     body = json.dumps(payload, separators=(",", ":")).encode()
     digest = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
     return {
         "X-Hub-Signature-256": f"sha256={digest}",
         "X-GitHub-Delivery": delivery_id,
-        "X-GitHub-Event": "push",
+        "X-GitHub-Event": event,
         "content-type": "application/json",
     }
 
@@ -41,7 +43,7 @@ def test_webhook_rejects_bad_signature(api_client, db_session_factory) -> None:
             await session.commit()
 
     asyncio.run(seed())
-    response = api_client.post("/webhooks/github/00000000-0000-0000-0000-000000000001", content=b"{}", headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Delivery": "d1", "X-GitHub-Event": "push"})
+    response = api_client.post("/webhooks/github", content=b"{}", headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Delivery": "d1", "X-GitHub-Event": "push"})
     assert response.status_code == 400
 
 
@@ -66,7 +68,7 @@ def test_webhook_rejects_non_ascii_signature(api_client, db_session_factory) -> 
     # Raw bytes -> Starlette decodes the header as latin-1 into a non-ASCII str,
     # the case that used to raise TypeError inside hmac.compare_digest.
     response = api_client.post(
-        "/webhooks/github/00000000-0000-0000-0000-000000000001",
+        "/webhooks/github",
         content=b"{}",
         headers={
             "X-Hub-Signature-256": b"sha256=\xff\xff",
@@ -102,7 +104,7 @@ def test_webhook_dedups_delivery_ids(api_client, db_session_factory) -> None:
     payload = {"repository": {"full_name": "org/repo"}, "ref": "refs/heads/main"}
     body = json.dumps(payload, separators=(",", ":")).encode()
     headers = _headers(payload, "hook-secret", "d-up-1")
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     first = api_client.post(url, content=body, headers=headers)
     second = api_client.post(url, content=body, headers=headers)
     assert first.json()["status"] == "received"
@@ -111,7 +113,7 @@ def test_webhook_dedups_delivery_ids(api_client, db_session_factory) -> None:
 
 def test_webhook_unconfigured_app_returns_503(api_client) -> None:
     response = api_client.post(
-        "/webhooks/github/00000000-0000-0000-0000-000000000001",
+        "/webhooks/github",
         content=b"{}",
         headers={
             "X-Hub-Signature-256": "sha256=bad",
@@ -152,7 +154,7 @@ def test_webhook_ignores_unlisted_repo_and_branch(api_client, db_session_factory
             await session.commit()
 
     asyncio.run(seed())
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     other_repo = {"repository": {"full_name": "org/other"}, "ref": "refs/heads/main"}
     other_branch = {"repository": {"full_name": "org/repo"}, "ref": "refs/heads/dev"}
     assert (
@@ -302,7 +304,7 @@ def test_project_webhook_deliveries_lists_history(
 
 def test_webhook_routes_are_outside_api(api_client: TestClient) -> None:
     paths = cast(FastAPI, api_client.app).openapi()["paths"]
-    assert "/webhooks/github/{project_id}" in paths
+    assert "/webhooks/github" in paths
     assert not any(path.startswith("/api/webhooks") for path in paths)
 
 
@@ -355,7 +357,7 @@ def test_push_triggers_git_source_deploy(
             "after": "abc123def456",
         }
 
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     ignored = push_payload("dev")
     assert api_client.post(
         url,
@@ -428,7 +430,7 @@ def test_tag_push_is_ignored_without_branch_filters(
         "after": "abc123def456",
     }
     response = api_client.post(
-        f"/webhooks/github/{project_id}",
+        "/webhooks/github",
         content=json.dumps(payload, separators=(",", ":")).encode(),
         headers=_headers(payload, "hook-secret", "push-tag"),
     )
@@ -491,7 +493,7 @@ def test_push_quota_gates_block_deploy(
         "ref": "refs/heads/main",
         "after": "abc123def456",
     }
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     body = json.dumps(payload, separators=(",", ":")).encode()
 
     async def over_compute(*args, **kwargs) -> None:
@@ -670,7 +672,7 @@ def test_linked_installation_resolves_token_for_pr_event(
         "content-type": "application/json",
     }
     response = api_client.post(
-        f"/webhooks/github/{project_id}", content=body, headers=headers
+        "/webhooks/github", content=body, headers=headers
     )
     assert response.json()["status"] == "received"
     assert len(captured) == 1
@@ -679,3 +681,331 @@ def test_linked_installation_resolves_token_for_pr_event(
     assert args[10] == "ghs_linked"
     assert requests[0].url.path == "/app/installations/988/access_tokens"
 
+
+
+def test_webhook_resolves_project_from_installation(api_client, db_session_factory) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+        GitHubWebhookDelivery,
+    )
+
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="123",
+                private_key_encrypted=encrypt_secret("pem"),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id,
+                    repo_full_name="org/repo",
+                    enabled=True,
+                    branch_filters=[],
+                    preview_enabled=False,
+                    preview_ttl_seconds=3600,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    payload = {"installation": {"id": 987}, "repository": {"full_name": "org/repo"}}
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    response = api_client.post(
+        "/webhooks/github",
+        content=body,
+        headers=_headers(payload, "hook-secret", "d-resolve", event="ping"),
+    )
+    assert response.json()["status"] == "received"
+
+    async def check() -> None:
+        async with db_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id == "d-resolve"
+                    )
+                )
+            ).scalar_one()
+            assert row.project_id == project_id
+
+    asyncio.run(check())
+
+
+def test_webhook_ignores_unknown_installation(api_client, db_session_factory) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookConfig
+
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id,
+                    repo_full_name="org/repo",
+                    enabled=True,
+                    branch_filters=[],
+                    preview_enabled=False,
+                    preview_ttl_seconds=3600,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    payload = {"installation": {"id": 999}, "repository": {"full_name": "org/repo"}}
+    response = api_client.post(
+        "/webhooks/github",
+        content=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=_headers(payload, "hook-secret", "d-unknown-install", event="ping"),
+    )
+    assert response.json() == {"status": "ignored"}
+
+
+def test_webhook_rejects_wrong_installation_target(api_client, db_session_factory) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    payload = {"installation": {"id": 987}}
+    headers = _headers(payload, "hook-secret", "d-wrong-target", event="ping")
+    headers["X-GitHub-Hook-Installation-Target-Type"] = "integration"
+    headers["X-GitHub-Hook-Installation-Target-ID"] = "999"
+    response = api_client.post(
+        "/webhooks/github",
+        content=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=headers,
+    )
+    assert response.status_code == 400
+
+
+def test_webhook_without_installation_or_repository_is_ignored(
+    api_client, db_session_factory
+) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    payload: dict = {}
+    response = api_client.post(
+        "/webhooks/github",
+        content=b"{}",
+        headers=_headers(payload, "hook-secret", "d-empty", event="ping"),
+    )
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+
+
+def _seed_shared_installation(
+    db_session_factory,
+    projects: list[tuple[uuid.UUID, str, bool]],
+    installation_id: str = "987",
+) -> None:
+    """Seed one App install serving several projects under one installation ID."""
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="123",
+                private_key_encrypted=encrypt_secret("pem"),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            for project_id, repo_full_name, enabled in projects:
+                session.add(
+                    GitHubAppInstallationId(
+                        app_install_id=install.id,
+                        project_id=project_id,
+                        installation_id=installation_id,
+                    )
+                )
+                session.add(
+                    GitHubWebhookConfig(
+                        project_id=project_id,
+                        repo_full_name=repo_full_name,
+                        enabled=enabled,
+                        branch_filters=[],
+                        preview_enabled=False,
+                        preview_ttl_seconds=3600,
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(seed())
+
+
+def _post_ping(
+    api_client: TestClient,
+    delivery_id: str,
+    repo_full_name: str,
+    installation_id: int | None = 987,
+):
+    payload: dict = {"repository": {"full_name": repo_full_name}}
+    if installation_id is not None:
+        payload["installation"] = {"id": installation_id}
+    return api_client.post(
+        "/webhooks/github",
+        content=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=_headers(payload, "hook-secret", delivery_id, event="ping"),
+    )
+
+
+def _landed_deliveries(db_session_factory, delivery_ids: list[str]) -> list:
+    import asyncio
+
+    from app.db.models import GitHubWebhookDelivery
+
+    async def fetch():
+        async with db_session_factory() as session:
+            return (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id.in_(delivery_ids)
+                    )
+                )
+            ).scalars().all()
+
+    return asyncio.run(fetch())
+
+
+def test_webhook_resolves_repo_per_project_under_shared_installation(
+    api_client, db_session_factory
+) -> None:
+    project_a, project_b = uuid.uuid4(), uuid.uuid4()
+    _seed_shared_installation(
+        db_session_factory,
+        [(project_a, "org/alpha", True), (project_b, "org/beta", True)],
+    )
+    assert _post_ping(api_client, "d-shared-a", "org/alpha").json() == {
+        "status": "received"
+    }
+    assert _post_ping(api_client, "d-shared-b", "org/beta").json() == {
+        "status": "received"
+    }
+    landed = {
+        row.delivery_id: row.project_id
+        for row in _landed_deliveries(
+            db_session_factory, ["d-shared-a", "d-shared-b"]
+        )
+    }
+    assert landed == {"d-shared-a": project_a, "d-shared-b": project_b}
+
+
+def test_webhook_ignores_ambiguous_installation_repo_match(
+    api_client, db_session_factory
+) -> None:
+    _seed_shared_installation(
+        db_session_factory,
+        [(uuid.uuid4(), "org/repo", True), (uuid.uuid4(), "org/repo", True)],
+    )
+    response = _post_ping(api_client, "d-ambiguous", "org/repo")
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-ambiguous"]) == []
+
+
+def test_webhook_ignores_disabled_project_config_with_mapping(
+    api_client, db_session_factory
+) -> None:
+    _seed_shared_installation(
+        db_session_factory, [(uuid.uuid4(), "org/repo", False)]
+    )
+    response = _post_ping(api_client, "d-disabled", "org/repo")
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-disabled"]) == []
+
+
+def test_webhook_ignores_ambiguous_legacy_repo_match(
+    api_client, db_session_factory
+) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookConfig
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            for _ in range(2):
+                session.add(
+                    GitHubWebhookConfig(
+                        project_id=uuid.uuid4(),
+                        repo_full_name="org/repo",
+                        enabled=True,
+                        branch_filters=[],
+                        preview_enabled=False,
+                        preview_ttl_seconds=3600,
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(seed())
+    response = _post_ping(api_client, "d-legacy-ambiguous", "org/repo", installation_id=None)
+    assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(db_session_factory, ["d-legacy-ambiguous"]) == []

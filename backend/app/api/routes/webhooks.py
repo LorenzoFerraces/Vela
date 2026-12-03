@@ -6,9 +6,9 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from typing import Annotated, Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -46,7 +46,11 @@ from app.core.exceptions import (
     TeamStorageQuotaExceededError,
     WebhookSignatureError,
 )
-from app.core.github_app import installation_token, verify_github_signature
+from app.core.github_app import (
+    installation_token,
+    verify_github_signature,
+    verify_installation_target,
+)
 from app.core.models import DeployConfig
 from app.core.previews import preview_deploy_config, teardown_preview
 from app.core.projects.repository import require_owner
@@ -69,9 +73,64 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
-@router.post("/webhooks/github/{project_id}", response_model=None)
+async def _resolve_webhook_config(
+    session: AsyncSession, install: GitHubAppInstall, body: dict[str, Any]
+) -> GitHubWebhookConfig | None:
+    """Find the enabled project config for this App-level delivery."""
+    repo_full_name = str((body.get("repository") or {}).get("full_name") or "")
+    if repo_full_name == "":
+        logger.info("Ignoring GitHub delivery with no repository full name")
+        return None
+    installation_id = str((body.get("installation") or {}).get("id") or "")
+    if installation_id:
+        # An installation is per GitHub account, so several projects may share
+        # one installation ID. Only a unique (installation, repo) match resolves.
+        matches = (
+            await session.execute(
+                select(GitHubWebhookConfig)
+                .join(
+                    GitHubAppInstallationId,
+                    GitHubAppInstallationId.project_id
+                    == GitHubWebhookConfig.project_id,
+                )
+                .where(
+                    GitHubAppInstallationId.app_install_id == install.id,
+                    GitHubAppInstallationId.installation_id == installation_id,
+                    GitHubWebhookConfig.repo_full_name == repo_full_name,
+                    GitHubWebhookConfig.enabled.is_(True),
+                )
+            )
+        ).scalars().all()
+        if len(matches) == 1:
+            return matches[0]
+        logger.info(
+            "Ignoring GitHub delivery for installation %s repo %s: %d matching configs",
+            installation_id,
+            repo_full_name,
+            len(matches),
+        )
+        return None
+    # ponytail: legacy payloads without an installation resolve by unique repo.
+    legacy_rows = (
+        await session.execute(
+            select(GitHubWebhookConfig).where(
+                GitHubWebhookConfig.repo_full_name == repo_full_name,
+                GitHubWebhookConfig.enabled.is_(True),
+            )
+        )
+    ).scalars().all()
+    if len(legacy_rows) == 1:
+        return legacy_rows[0]
+    logger.info(
+        "Ignoring legacy GitHub delivery for repo %s: %d matching configs",
+        repo_full_name,
+        len(legacy_rows),
+    )
+    return None
+
+
+@router.post("/webhooks/github", response_model=None)
 async def github_webhook(
-    project_id: uuid.UUID,
     request: Request,
     background_tasks: BackgroundTasks,
     session: Annotated[AsyncSession, Depends(get_db)],
@@ -83,7 +142,7 @@ async def github_webhook(
     traffic_router: Annotated[TrafficRouter, Depends(get_traffic_router)],
     image_builder: Annotated[DefaultImageBuilder, Depends(get_image_builder)],
 ) -> dict[str, str] | JSONResponse:
-    """Verify the HMAC, record the delivery and accept configured push / PR events."""
+    """Verify the HMAC, resolve the project and accept configured push / PR events."""
     payload = await request.body()
     delivery_id = request.headers.get("X-GitHub-Delivery", "")
     signature = request.headers.get("X-Hub-Signature-256")
@@ -95,6 +154,22 @@ async def github_webhook(
         payload, decrypt_secret(install.webhook_secret_encrypted), signature
     ):
         raise WebhookSignatureError("Invalid webhook signature")
+    if not verify_installation_target(
+        request.headers.get("X-GitHub-Hook-Installation-Target-Type"),
+        request.headers.get("X-GitHub-Hook-Installation-Target-ID"),
+        install.app_id,
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook target does not match this GitHub App",
+        )
+
+    body = json.loads(payload)
+    config = await _resolve_webhook_config(session, install, body)
+    if config is None:
+        return {"status": "ignored"}
+    project_id = config.project_id
+    repo_full_name = config.repo_full_name
 
     existing = (
         await session.execute(
@@ -106,19 +181,6 @@ async def github_webhook(
     if existing is not None:
         return {"status": "duplicate"}
 
-    body = json.loads(payload)
-    config = (
-        await session.execute(
-            select(GitHubWebhookConfig).where(
-                GitHubWebhookConfig.project_id == project_id,
-                GitHubWebhookConfig.repo_full_name == body["repository"]["full_name"],
-                GitHubWebhookConfig.enabled.is_(True),
-            )
-        )
-    ).scalar_one_or_none()
-    if config is None:
-        return {"status": "ignored"}
-
     raw_ref = str(body.get("ref") or "")
     if event == "push" and not raw_ref.startswith("refs/heads/"):
         return {"status": "ignored"}
@@ -126,7 +188,6 @@ async def github_webhook(
     if event != "pull_request" and config.branch_filters and branch not in config.branch_filters:
         return {"status": "ignored"}
 
-    repo_full_name = body["repository"]["full_name"]
     pull_request = body.get("pull_request") or {}
     pr_number = pull_request.get("number") if isinstance(pull_request.get("number"), int) else None
     is_fork = bool(((pull_request.get("head") or {}).get("repo") or {}).get("fork", False))
@@ -155,7 +216,7 @@ async def github_webhook(
                 # without a committed delivery deduping the retry away.
                 return JSONResponse(
                     status_code=503,
-                    content={"status": "failed", "detail": f"GitHub token unavailable: {exc}"},
+                    content={"status": "failed", "detail": "GitHub token unavailable"},
                 )
 
     delivery = GitHubWebhookDelivery(

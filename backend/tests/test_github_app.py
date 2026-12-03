@@ -179,3 +179,71 @@ def test_project_token_falls_back_to_pat(
             )
 
     assert asyncio.run(call()) == "ghp_user_token"
+
+@pytest.fixture(autouse=True)
+def _clear_installation_token_cache() -> None:
+    github_app._clear_token_cache()
+
+
+def test_verify_installation_target_accepts_only_matching_app() -> None:
+    assert github_app.verify_installation_target("integration", "12345", "12345") is True
+    assert github_app.verify_installation_target("integration", "999", "12345") is False
+    assert github_app.verify_installation_target("repository", "12345", "12345") is False
+    # Older deliveries omit the headers; they are not a mismatch.
+    assert github_app.verify_installation_target(None, None, "12345") is True
+
+
+def test_installation_token_is_cached_until_expiry(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = uuid.uuid4()
+    pem = _rsa_pem()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="12345",
+                private_key_encrypted=encrypt_secret(pem),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            201,
+            json={"token": "ghs_cached", "expires_at": "2099-01-01T00:00:00Z"},
+        )
+
+    original = httpx.AsyncClient
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(github_app.httpx, "AsyncClient", patched_client)
+
+    async def call() -> str:
+        async with db_session_factory() as session:
+            return await github_app.installation_token(session, project_id)
+
+    assert asyncio.run(call()) == "ghs_cached"
+    assert asyncio.run(call()) == "ghs_cached"
+    assert len(requests) == 1
+
+    github_app._clear_token_cache()
+    assert asyncio.run(call()) == "ghs_cached"
+    assert len(requests) == 2
