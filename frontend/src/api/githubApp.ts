@@ -16,6 +16,8 @@ export interface WebhookConfigPublic {
   branch_filters: string[]
   preview_enabled: boolean
   preview_ttl_seconds: number
+  installation_id: string | null
+  account_login: string | null
 }
 
 export interface WebhookDeliveryPublic {
@@ -41,6 +43,7 @@ export interface WebhookConfigUpdate {
   branch_filters: string[]
   preview_enabled: boolean
   preview_ttl_seconds: number
+  installation_id?: string | null
 }
 
 export const getGithubAppConfig = () =>

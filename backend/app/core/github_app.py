@@ -17,7 +17,8 @@ from app.core.exceptions import GitHubAppNotConfiguredError
 from app.core.security.secrets import decrypt_secret
 from app.db.models import GitHubAppInstall, GitHubAppInstallationId
 
-_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+_TokenCacheKey = tuple[uuid.UUID, str, str, str]
+_TOKEN_CACHE: dict[_TokenCacheKey, tuple[str, float]] = {}
 
 
 def _clear_token_cache() -> None:
@@ -52,25 +53,49 @@ def verify_github_signature(
     )
 
 
-async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> str:
-    """Mint an App JWT and exchange it for a project's installation token."""
+async def installation_token(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    installation_id: str | None = None,
+    force_refresh: bool = False,
+) -> str:
+    """Mint an App JWT and exchange it for a project's installation token.
+
+    ``installation_id`` binds the lookup to the installation that authorized
+    routing. ``force_refresh`` skips the cache so a webhook delivery verifies
+    installation availability before consuming its delivery ID.
+    """
     install = (await session.execute(select(GitHubAppInstall))).scalar_one_or_none()
     if install is None:
         raise GitHubAppNotConfiguredError("GitHub App is not configured")
-    mapping = (
-        await session.execute(
-            select(GitHubAppInstallationId).where(
-                GitHubAppInstallationId.project_id == project_id
-            )
+    mapping_query = select(GitHubAppInstallationId).where(
+        GitHubAppInstallationId.project_id == project_id,
+        GitHubAppInstallationId.app_install_id == install.id,
+    )
+    if installation_id is not None:
+        mapping_query = mapping_query.where(
+            GitHubAppInstallationId.installation_id == installation_id
         )
-    ).scalar_one_or_none()
+    mapping = (await session.execute(mapping_query)).scalar_one_or_none()
     if mapping is None:
         raise GitHubAppNotConfiguredError(
             "No GitHub App installation is linked to this project"
         )
-    cached = _TOKEN_CACHE.get(mapping.installation_id)
-    if cached is not None and cached[1] - 30 > time.time():
-        return cached[0]
+
+    credential_revision = hashlib.sha256(
+        install.private_key_encrypted
+    ).hexdigest()
+    cache_key: _TokenCacheKey = (
+        install.id,
+        install.app_id,
+        credential_revision,
+        mapping.installation_id,
+    )
+    if not force_refresh:
+        cached = _TOKEN_CACHE.get(cache_key)
+        if cached is not None and cached[1] - 30 > time.time():
+            return cached[0]
 
     now = int(time.time())
     assertion = jwt.encode(
@@ -98,5 +123,5 @@ async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> st
         except ValueError:
             pass
     # ponytail: per-process dict, no lock; duplicate mints under a burst are harmless.
-    _TOKEN_CACHE[mapping.installation_id] = (token, expires_at)
+    _TOKEN_CACHE[cache_key] = (token, expires_at)
     return token
