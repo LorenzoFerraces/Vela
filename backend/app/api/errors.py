@@ -78,6 +78,7 @@ from app.core.exceptions import (
     VelaError,
     VolumeUploadNotFoundError,
     WebhookReplayError,
+    WebhookRepoNotVerifiableError,
     WebhookRouteConflictError,
     WebhookSignatureError,
 )
@@ -300,6 +301,16 @@ def register_exception_handlers(app) -> None:
         """Return a 400 for forbidden preview secrets and invalid webhooks."""
         return JSONResponse(
             status_code=status.HTTP_400_BAD_REQUEST,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(WebhookRepoNotVerifiableError)
+    async def webhook_repo_not_verifiable_handler(
+        _request: Request, exc: WebhookRepoNotVerifiableError
+    ) -> JSONResponse:
+        """Return 403 when GitHub does not confirm a webhook repo claim."""
+        return JSONResponse(
+            status_code=status.HTTP_403_FORBIDDEN,
             content={"detail": str(exc)},
         )
 

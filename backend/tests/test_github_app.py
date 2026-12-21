@@ -145,7 +145,9 @@ def test_project_token_prefers_installation_token(
     seeded_user,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def app_token(_session: AsyncSession, _project_id: uuid.UUID) -> str:
+    async def app_token(
+        _session: AsyncSession, _project_id: uuid.UUID, **kwargs: object
+    ) -> str:
         return "ghs_app_token"
 
     monkeypatch.setattr(github_auth, "installation_token", app_token)
@@ -164,7 +166,9 @@ def test_project_token_falls_back_to_pat(
     seeded_user,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def no_app(_session: AsyncSession, _project_id: uuid.UUID) -> str:
+    async def no_app(
+        _session: AsyncSession, _project_id: uuid.UUID, **kwargs: object
+    ) -> str:
         raise GitHubAppNotConfiguredError("not configured")
 
     async def pat(_session: AsyncSession, _user: Any, _source: str) -> str:
@@ -180,6 +184,32 @@ def test_project_token_falls_back_to_pat(
             )
 
     assert asyncio.run(call()) == "ghp_user_token"
+
+
+def test_project_token_forces_fresh_installation_token(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    seeded_user,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual deploys must not serve a cached token that GitHub already revoked."""
+    captured: dict[str, object] = {}
+
+    async def app_token(
+        _session: AsyncSession, _project_id: uuid.UUID, **kwargs: object
+    ) -> str:
+        captured.update(kwargs)
+        return "ghs_fresh"
+
+    monkeypatch.setattr(github_auth, "installation_token", app_token)
+
+    async def call() -> str | None:
+        async with db_session_factory() as session:
+            return await github_auth.github_token_for_project(
+                session, uuid.uuid4(), seeded_user
+            )
+
+    assert asyncio.run(call()) == "ghs_fresh"
+    assert captured.get("force_refresh") is True
 
 @pytest.fixture(autouse=True)
 def _clear_installation_token_cache() -> None:

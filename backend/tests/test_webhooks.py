@@ -28,6 +28,57 @@ def _headers(
     }
 
 
+def _rsa_pem() -> str:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+
+
+def _skip_repo_claim_verification(monkeypatch) -> None:
+    """Bypass GitHub claim verification in tests that are not about it."""
+
+    async def skip(*args: object, **kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(
+        "app.api.routes.webhooks.verify_webhook_repo_claim", skip
+    )
+
+
+def _patch_github_api(
+    monkeypatch,
+    *,
+    installation_repo_status: int = 200,
+    user_repo_status: int = 200,
+) -> None:
+    """Serve the installation-token mint and repo checks from MockTransport."""
+    import httpx
+
+    from app.core import github_webhooks
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/access_tokens"):
+            return httpx.Response(201, json={"token": "ghs_installation"})
+        bearer = request.headers.get("Authorization", "").removeprefix("Bearer ")
+        if bearer == "ghs_installation":
+            return httpx.Response(installation_repo_status, json={})
+        return httpx.Response(user_repo_status, json={})
+
+    original_client = httpx.AsyncClient
+
+    def patched_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)  # type: ignore[assignment]
+        return original_client(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(github_webhooks.httpx, "AsyncClient", patched_client)
+
+
 def test_webhook_rejects_bad_signature(api_client, db_session_factory) -> None:
     import asyncio
 
@@ -79,7 +130,9 @@ def test_webhook_rejects_non_ascii_signature(api_client, db_session_factory) -> 
     assert response.status_code == 400
 
 
-def test_webhook_dedups_delivery_ids(api_client, db_session_factory) -> None:
+def test_webhook_dedups_delivery_ids(
+    api_client, db_session_factory, monkeypatch
+) -> None:
     import asyncio
     import uuid
 
@@ -101,6 +154,12 @@ def test_webhook_dedups_delivery_ids(api_client, db_session_factory) -> None:
             await session.commit()
 
     asyncio.run(seed())
+
+    async def fake_token(session, project_id, **kwargs) -> str:
+        return "inst-token-dedup"
+
+    monkeypatch.setattr("app.api.routes.webhooks.installation_token", fake_token)
+
     payload = {"repository": {"full_name": "org/repo"}, "ref": "refs/heads/main"}
     body = json.dumps(payload, separators=(",", ":")).encode()
     headers = _headers(payload, "hook-secret", "d-up-1")
@@ -569,6 +628,7 @@ def test_linked_installation_resolves_token_for_pr_event(
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode("utf-8")
+    _skip_repo_claim_verification(monkeypatch)
 
     async def seed() -> None:
         async with db_session_factory() as session:
@@ -1083,13 +1143,15 @@ def test_webhook_rejects_supplied_invalid_installation_without_legacy_fallback(
 
 
 def test_project_webhook_config_saves_installation_atomically(
-    api_client, db_session_factory, seeded_user
+    api_client, db_session_factory, seeded_user, monkeypatch
 ) -> None:
     import asyncio
 
     from app.core.projects.repository import get_personal_project_id
     from app.core.security.secrets import encrypt_secret
     from app.db.models import GitHubAppInstall, GitHubAppInstallationId
+
+    _skip_repo_claim_verification(monkeypatch)
 
     async def seed() -> uuid.UUID:
         async with db_session_factory() as session:
@@ -1138,7 +1200,7 @@ def test_project_webhook_config_saves_installation_atomically(
 
 
 def test_competing_project_cannot_block_installation_repo_route(
-    api_client, db_session_factory, seeded_user, provision_user
+    api_client, db_session_factory, seeded_user, provision_user, monkeypatch
 ) -> None:
     import asyncio
 
@@ -1146,6 +1208,7 @@ def test_competing_project_cannot_block_installation_repo_route(
     from app.core.security.secrets import encrypt_secret
     from app.db.models import GitHubAppInstall, GitHubWebhookDelivery
 
+    _skip_repo_claim_verification(monkeypatch)
     other_user, other_token = provision_user("competing-webhook@example.com")
 
     async def seed() -> tuple[uuid.UUID, uuid.UUID]:
@@ -1203,6 +1266,180 @@ def test_competing_project_cannot_block_installation_repo_route(
             return row.project_id
 
     assert asyncio.run(delivery_project()) == project_a
+
+
+def _seed_app_install(db_session_factory, seeded_user) -> uuid.UUID:
+    """Seed the App install and return the seeded user's personal project."""
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall
+
+    async def seed() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            assert user is not None
+            project_id = await get_personal_project_id(session, user)
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret(_rsa_pem()),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+            return project_id
+
+    return asyncio.run(seed())
+
+
+def test_webhook_claim_rejected_when_installation_cannot_read_repo(
+    api_client, db_session_factory, seeded_user, monkeypatch
+) -> None:
+    project_id = _seed_app_install(db_session_factory, seeded_user)
+    _patch_github_api(monkeypatch, installation_repo_status=404)
+
+    put = api_client.put(
+        f"/api/projects/{project_id}/github-webhook",
+        json={
+            "repo_full_name": "org/repo",
+            "enabled": True,
+            "installation_id": "987",
+        },
+    )
+    assert put.status_code == 403
+    assert "org/repo" in put.json()["detail"]
+    # The rejected claim must not persist: no config row, no mapping.
+    stored = api_client.get(f"/api/projects/{project_id}/github-webhook").json()
+    assert stored["enabled"] is False
+    assert stored["repo_full_name"] is None
+    assert stored["installation_id"] is None
+
+
+def test_webhook_claim_rejected_when_claimer_cannot_read_repo(
+    api_client, db_session_factory, seeded_user, monkeypatch
+) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import UserOAuthIdentity
+
+    project_id = _seed_app_install(db_session_factory, seeded_user)
+
+    async def link_identity() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                UserOAuthIdentity(
+                    user_id=seeded_user.id,
+                    provider="github",
+                    provider_subject="claimer-subject",
+                    username="claimer",
+                    access_token_encrypted=encrypt_secret("ghp_claimer"),
+                )
+            )
+            await session.commit()
+
+    asyncio.run(link_identity())
+    _patch_github_api(monkeypatch, user_repo_status=404)
+
+    put = api_client.put(
+        f"/api/projects/{project_id}/github-webhook",
+        json={
+            "repo_full_name": "org/repo",
+            "enabled": True,
+            "installation_id": "987",
+        },
+    )
+    assert put.status_code == 403
+    assert "cannot access" in put.json()["detail"]
+
+
+def test_webhook_claim_allows_admin_without_github_identity(
+    api_client: TestClient, db_session_factory, provision_user, monkeypatch
+) -> None:
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall
+
+    admin_user, admin_token = provision_user(
+        "admin-webhook-claim@example.com", role="admin"
+    )
+
+    async def seed() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, admin_user.id)
+            assert user is not None
+            project_id = await get_personal_project_id(session, user)
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret(_rsa_pem()),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+            return project_id
+
+    project_id = asyncio.run(seed())
+    _patch_github_api(monkeypatch)
+
+    with TestClient(api_client.app) as client:
+        client.headers["Authorization"] = f"Bearer {admin_token}"
+        put = client.put(
+            f"/api/projects/{project_id}/github-webhook",
+            json={
+                "repo_full_name": "org/repo",
+                "enabled": True,
+                "installation_id": "987",
+            },
+        )
+    assert put.status_code == 200
+    assert put.json()["installation_id"] == "987"
+
+
+def test_installation_link_rejected_without_claimer_identity(
+    api_client, db_session_factory, seeded_user, monkeypatch
+) -> None:
+    """The installation endpoint verifies claims on first link too."""
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookConfig
+
+    async def seed() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            assert user is not None
+            project_id = await get_personal_project_id(session, user)
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret(_rsa_pem()),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id, repo_full_name="org/repo", enabled=True,
+                    branch_filters=[], preview_enabled=False, preview_ttl_seconds=3600,
+                )
+            )
+            await session.commit()
+            return project_id
+
+    project_id = asyncio.run(seed())
+    _patch_github_api(monkeypatch)
+
+    link = api_client.put(
+        f"/api/projects/{project_id}/github-webhook/installation",
+        json={"installation_id": "987"},
+    )
+    assert link.status_code == 403
+    assert "GitHub account" in link.json()["detail"]
 
 
 def test_webhook_forced_exchange_preserves_retry_after_warm_cache(
@@ -1309,3 +1546,108 @@ def test_webhook_forced_exchange_preserves_retry_after_warm_cache(
     assert len(requests) == 3
     assert len(_landed_deliveries(db_session_factory, ["d-warm-cache-retry"])) == 1
     github_app._clear_token_cache()
+
+
+def test_webhook_mapping_race_returns_503_without_touching_preview(
+    api_client, db_session_factory, seeded_user, monkeypatch
+) -> None:
+    """A resolve→mint mapping race must stay retryable: no consumed delivery,
+    no failed marker on the healthy preview."""
+    import asyncio
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.exceptions import GitHubAppNotConfiguredError
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+        GitHubWebhookDelivery,
+        PreviewDeploy,
+    )
+
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="123",
+                private_key_encrypted=encrypt_secret("pem"),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id, repo_full_name="org/repo", enabled=True,
+                    branch_filters=[], preview_enabled=True, preview_ttl_seconds=3600,
+                    created_by_user_id=seeded_user.id,
+                )
+            )
+            session.add(
+                PreviewDeploy(
+                    project_id=project_id, repo_full_name="org/repo", pr_number=7,
+                    head_sha="aaaabbbbcccc", container_id="healthy-container",
+                    container_name="pr-7-healthy", route_host="pr7.example.test",
+                    public_url="https://pr7.example.test/",
+                    expires_at=datetime.now(UTC) + timedelta(hours=1),
+                    status="deployed",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+
+    async def racing_token(session, project_id, **kwargs) -> str:
+        # The mapping vanished between resolve and mint (relink race).
+        raise GitHubAppNotConfiguredError("No GitHub App installation is linked")
+
+    monkeypatch.setattr("app.api.routes.webhooks.installation_token", racing_token)
+
+    payload = {
+        "action": "opened",
+        "installation": {"id": 987},
+        "repository": {"full_name": "org/repo"},
+        "pull_request": {
+            "number": 7,
+            "head": {
+                "sha": "aaaabbbbcccc",
+                "repo": {"fork": False, "clone_url": "https://github.com/org/repo.git"},
+            },
+        },
+    }
+    response = api_client.post(
+        "/webhooks/github",
+        content=json.dumps(payload, separators=(",", ":")).encode(),
+        headers=_headers(payload, "hook-secret", "pr-mapping-race", event="pull_request"),
+    )
+    assert response.status_code == 503
+    assert response.json() == {"status": "failed", "detail": "GitHub token unavailable"}
+
+    async def state() -> tuple[int, str, object]:
+        async with db_session_factory() as session:
+            deliveries = (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id == "pr-mapping-race"
+                    )
+                )
+            ).scalars().all()
+            row = (
+                await session.execute(
+                    select(PreviewDeploy).where(PreviewDeploy.pr_number == 7)
+                )
+            ).scalar_one()
+            return len(deliveries), row.status, row.closed_at
+
+    delivery_count, preview_status, closed_at = asyncio.run(state())
+    assert delivery_count == 0  # the delivery stays unconsumed for redelivery
+    assert preview_status == "deployed"  # the healthy preview is untouched
+    assert closed_at is None

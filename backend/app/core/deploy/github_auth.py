@@ -42,7 +42,9 @@ async def github_token_for_project(
 ) -> str | None:
     """Prefer the project's App installation token, fall back to the user's PAT."""
     try:
-        return await installation_token(session, project_id)
+        # Manual deploys are human-paced: always mint fresh so a revoked
+        # cached token cannot fail checkout until the cache expires.
+        return await installation_token(session, project_id, force_refresh=True)
     except GitHubAppNotConfiguredError:
         return await github_token_for_url(session, user, "https://github.com/")
 

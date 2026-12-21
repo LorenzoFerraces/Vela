@@ -534,9 +534,11 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
     assert asyncio.run(get_preview()).status == "closed"
 
 
-def test_preview_without_app_link_fails_gracefully(
+def test_preview_without_app_link_returns_retryable_503(
     api_client, db_session_factory, seeded_user
 ) -> None:
+    """An unlinked project cannot mint a token: the delivery stays uncommitted
+    (retryable) and no failed preview marker is written."""
     project_id = uuid.uuid4()
     _seed_webhook(db_session_factory, project_id, seeded_user.id)
     payload, body = _pr_payload("opened", "aaaabbbbcccc", "feature")
@@ -546,31 +548,93 @@ def test_preview_without_app_link_fails_gracefully(
         content=body,
         headers=_headers(payload, "pull_request", delivery_id),
     )
-    assert response.status_code == 200
-    assert response.json() == {"status": "failed"}
+    assert response.status_code == 503
+    assert response.json() == {"status": "failed", "detail": "GitHub token unavailable"}
 
-    async def get_rows() -> tuple[GitHubWebhookDelivery, PreviewDeploy]:
+    async def row_counts() -> tuple[int, int]:
         async with db_session_factory() as session:
-            delivery = (
+            deliveries = (
                 await session.execute(
                     select(GitHubWebhookDelivery).where(
                         GitHubWebhookDelivery.delivery_id == delivery_id
                     )
                 )
-            ).scalar_one()
-            preview = (
+            ).scalars().all()
+            previews = (
                 await session.execute(
                     select(PreviewDeploy).where(
                         PreviewDeploy.project_id == project_id,
                         PreviewDeploy.pr_number == 21,
                     )
                 )
-            ).scalar_one()
-            return delivery, preview
+            ).scalars().all()
+            return len(deliveries), len(previews)
 
-    delivery, preview = asyncio.run(get_rows())
-    assert "installation" in (delivery.error or "").lower()
-    assert preview.status == "failed"
+    assert asyncio.run(row_counts()) == (0, 0)
+
+
+def test_closed_pr_after_relink_still_tears_down_preview(
+    api_client, db_session_factory, seeded_user
+) -> None:
+    """A close delivery whose project no longer resolves must still close the
+    PR's open preview instead of leaving it public until TTL GC."""
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed_previews() -> datetime:
+        terminal_closed_at = datetime.now(UTC) - timedelta(minutes=5)
+        async with db_session_factory() as session:
+            session.add(
+                PreviewDeploy(
+                    project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                    head_sha="oldsha123", container_id="open-container",
+                    container_name="pr-21-open", route_host="open.example.test",
+                    public_url="https://open.example.test/",
+                    expires_at=datetime.now(UTC) + timedelta(minutes=5),
+                    status="deployed",
+                )
+            )
+            session.add(
+                PreviewDeploy(
+                    project_id=project_id, repo_full_name="org/repo", pr_number=22,
+                    head_sha="oldsha456", container_id="terminal-container",
+                    container_name="pr-22-term", expires_at=terminal_closed_at,
+                    status="closed", closed_at=terminal_closed_at,
+                )
+            )
+            # Relink: the project's webhook now points at a different repo, so
+            # a close delivery for org/repo no longer resolves to it.
+            config = await session.get(GitHubWebhookConfig, project_id)
+            assert config is not None
+            config.repo_full_name = "org/other"
+            await session.commit()
+            return terminal_closed_at
+
+    terminal_closed_at = asyncio.run(seed_previews())
+    payload, body = _pr_payload("closed", "oldsha123", "feature")
+    response = api_client.post(
+        "/webhooks/github",
+        content=body,
+        headers=_headers(payload, "pull_request", "pr-relink-close"),
+    )
+    assert response.json() == {"status": "ignored"}
+
+    async def rows() -> dict[int, PreviewDeploy]:
+        async with db_session_factory() as session:
+            result = (
+                await session.execute(
+                    select(PreviewDeploy).where(
+                        PreviewDeploy.project_id == project_id
+                    )
+                )
+            ).scalars().all()
+            return {row.pr_number: row for row in result}
+
+    closed_rows = asyncio.run(rows())
+    assert closed_rows[21].status == "closed"
+    assert closed_rows[21].closed_at is not None
+    # The already-terminal row is left untouched.
+    assert closed_rows[22].closed_at == terminal_closed_at.replace(tzinfo=None)
 
 
 def test_collect_expired_previews_survives_remove_errors(db_session_factory) -> None:

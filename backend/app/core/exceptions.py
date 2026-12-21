@@ -504,5 +504,9 @@ class WebhookRouteConflictError(VelaError):
     """Another project already routes the same repository for that installation."""
 
 
+class WebhookRepoNotVerifiableError(VelaError):
+    """GitHub does not confirm the claimed repo for the installation or the claimer."""
+
+
 class PreviewSecretForbiddenError(VelaError):
     """A preview deploy attempted to use a production secret or env value."""

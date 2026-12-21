@@ -7,14 +7,22 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.exceptions import WebhookRouteConflictError
+from app.core.auth.enums import UserRole
+from app.core.exceptions import (
+    WebhookRepoNotVerifiableError,
+    WebhookRouteConflictError,
+)
+from app.core.github_app import installation_token
+from app.core.oauth import decrypt_identity_token, get_github_identity
 from app.db.models import (
     GitHubAppInstall,
     GitHubAppInstallationId,
     GitHubWebhookConfig,
+    User,
 )
 
 logger = logging.getLogger(__name__)
@@ -142,4 +150,71 @@ async def ensure_webhook_claim_available(
         raise WebhookRouteConflictError(
             "This repository is already routed for another project "
             "under that GitHub installation."
+        )
+
+
+async def _github_repo_status(access_token: str, repo_full_name: str) -> int | None:
+    """GET /repos/{full_name}; ``None`` when GitHub could not be reached."""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.get(
+                f"https://api.github.com/repos/{repo_full_name}",
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                },
+            )
+    except httpx.HTTPError:
+        logger.warning("Could not reach GitHub while verifying %s", repo_full_name)
+        return None
+    return response.status_code
+
+
+async def verify_webhook_repo_claim(
+    session: AsyncSession,
+    *,
+    user: User,
+    project_id: uuid.UUID,
+    installation_id: str,
+    repo_full_name: str,
+) -> None:
+    """Reject a claim GitHub cannot confirm for the installation or the claimer.
+
+    The App installation token proves the pair actually serves deliveries;
+    the claimer's own GitHub credential proves they may point them at it.
+    Unreachable GitHub or an unmintable token skips the checks it gates —
+    only definitive GitHub answers (or a missing claimer credential) reject.
+    """
+    token: str | None = None
+    try:
+        token = await installation_token(
+            session, project_id, installation_id=installation_id, force_refresh=True
+        )
+    except Exception:  # noqa: BLE001 — an unmintable token skips the pair check; the claimer check below still applies
+        logger.warning(
+            "Could not mint an installation token while verifying %s for project %s",
+            repo_full_name,
+            project_id,
+        )
+    if token is not None:
+        status = await _github_repo_status(token, repo_full_name)
+        if status in (403, 404):
+            raise WebhookRepoNotVerifiableError(
+                f"GitHub does not confirm that installation {installation_id} "
+                f"serves {repo_full_name}."
+            )
+    if user.role == UserRole.ADMIN:
+        return
+    identity = await get_github_identity(session, user.id)
+    claimer_token = decrypt_identity_token(identity) if identity is not None else None
+    if claimer_token is None:
+        raise WebhookRepoNotVerifiableError(
+            "Connect your GitHub account with access to this repository "
+            "before claiming it."
+        )
+    status = await _github_repo_status(claimer_token, repo_full_name)
+    if status is not None and status != 200:
+        raise WebhookRepoNotVerifiableError(
+            f"Your GitHub account cannot access {repo_full_name}."
         )

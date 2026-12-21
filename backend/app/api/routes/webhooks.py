@@ -54,6 +54,7 @@ from app.core.github_app import (
 from app.core.github_webhooks import (
     ensure_webhook_claim_available,
     resolve_webhook_config,
+    verify_webhook_repo_claim,
 )
 from app.core.models import DeployConfig
 from app.core.previews import preview_deploy_config, teardown_preview
@@ -115,6 +116,13 @@ async def github_webhook(
     body = json.loads(payload)
     resolved = await resolve_webhook_config(session, install, body)
     if resolved is None:
+        # The delivery is HMAC-verified and repo full names are globally
+        # unique, so a genuine PR close still tears down its preview even
+        # when the project no longer resolves (e.g. after a relink).
+        if event == "pull_request" and body.get("action") == "closed":
+            await _teardown_unresolved_closed_pr(
+                session, body, orchestrator, traffic_router
+            )
         return {"status": "ignored"}
     config = resolved.config
     project_id = config.project_id
@@ -150,7 +158,6 @@ async def github_webhook(
     # Mint before recording the delivery: a transient failure must not leave a
     # committed delivery that dedups away GitHub's retry.
     token: str | None = None
-    token_error: Exception | None = None
     if preview_action or push_action:
         try:
             token = await installation_token(
@@ -159,19 +166,21 @@ async def github_webhook(
                 installation_id=resolved.installation_id,
                 force_refresh=True,
             )
-        except Exception as exc:  # noqa: BLE001 — deliberate boundary: any mint failure becomes a failed delivery, no exception escapes the receiver
-            token_error = exc
+        except Exception as exc:  # noqa: BLE001 — deliberate boundary: any mint failure becomes a retryable 503, no exception escapes the receiver
             logger.warning("Installation token unavailable for %s: %s", delivery_id, exc)
+            # A mapping race (resolve succeeded, mint says NotConfigured) is
+            # retryable: redelivery re-resolves under the new link. Never mark
+            # a healthy preview failed over a transient relink.
             if not isinstance(exc, GitHubAppNotConfiguredError):
                 await _fail_existing_preview(
                     session, project_id, repo_full_name, pr_number, exc
                 )
-                # No delivery row exists yet: a 5xx lets GitHub auto-redeliver
-                # without a committed delivery deduping the retry away.
-                return JSONResponse(
-                    status_code=503,
-                    content={"status": "failed", "detail": "GitHub token unavailable"},
-                )
+            # No delivery row exists yet: a 5xx lets GitHub auto-redeliver
+            # without a committed delivery deduping the retry away.
+            return JSONResponse(
+                status_code=503,
+                content={"status": "failed", "detail": "GitHub token unavailable"},
+            )
 
     delivery = GitHubWebhookDelivery(
         delivery_id=delivery_id,
@@ -182,8 +191,7 @@ async def github_webhook(
         branch=branch,
         pr_number=pr_number,
         is_fork=is_fork,
-        status="failed" if token_error is not None else "received",
-        error=str(token_error) if token_error is not None else None,
+        status="received",
     )
     session.add(delivery)
     # The unique delivery_id constraint backstops the check above: a racing
@@ -198,7 +206,7 @@ async def github_webhook(
         if not await _enqueue_preview(
             session, background_tasks, registry, session_factory,
             orchestrator, traffic_router, image_builder, config, project_id,
-            repo_full_name, pr_number, pull_request, delivery, token, token_error,
+            repo_full_name, pr_number, pull_request, delivery, token,
         ):
             return {"status": "failed"}
     elif event == "pull_request" and config.preview_enabled and pr_number is not None and action == "closed":
@@ -209,7 +217,7 @@ async def github_webhook(
     elif push_action and not await _enqueue_push_deploy(
         session, background_tasks, registry, session_factory,
         orchestrator, traffic_router, image_builder, config, project_id,
-        repo_full_name, body, delivery, token, token_error,
+        repo_full_name, body, delivery, token,
     ):
         return {"status": "failed"}
     return {"status": "received"}
@@ -251,7 +259,6 @@ async def _enqueue_preview(
     pull_request: dict,
     delivery: GitHubWebhookDelivery,
     token: str | None,
-    token_error: Exception | None,
 ) -> bool:
     """Upsert the preview row and deploy the PR head through the source worker."""
     head = pull_request.get("head") or {}
@@ -297,12 +304,6 @@ async def _enqueue_preview(
         row.container_name = None
         row.route_host = None
         row.public_url = None
-
-    if token_error is not None:
-        row.status = "failed"
-        delivery.error = str(token_error)
-        await session.commit()
-        return False
 
     try:
         await enforce_team_compute_capacity(
@@ -422,18 +423,12 @@ async def _enqueue_push_deploy(
     body: dict,
     delivery: GitHubWebhookDelivery,
     token: str | None,
-    token_error: Exception | None,
 ) -> bool:
     """Enqueue a production deploy of the pushed ref through the source worker."""
     clone_url = str((body.get("repository") or {}).get("clone_url") or "")
     head_sha = str(body.get("after") or "")
     if not clone_url or config.created_by_user_id is None:
         return True
-    if token_error is not None:
-        delivery.status = "failed"
-        delivery.error = str(token_error)
-        await session.commit()
-        return False
 
     try:
         await enforce_team_compute_capacity(
@@ -541,6 +536,41 @@ async def _teardown_preview_row(
         return
     await teardown_preview(session, row, orchestrator, traffic_router)
     await session.commit()
+
+
+async def _teardown_unresolved_closed_pr(
+    session: AsyncSession,
+    body: dict,
+    orchestrator: ContainerOrchestrator,
+    traffic_router: TrafficRouter,
+) -> None:
+    """Close open previews for a PR close whose project no longer resolves.
+
+    Runs only on the ignored path: the delivery is HMAC-verified and repo full
+    names are globally unique on GitHub, so a genuine close is the correct
+    teardown trigger regardless of the project's current link state.
+    """
+    repository = body.get("repository")
+    repo_full_name = repository.get("full_name") if isinstance(repository, dict) else None
+    pull_request = body.get("pull_request") or {}
+    pr_number = pull_request.get("number") if isinstance(pull_request.get("number"), int) else None
+    if not isinstance(repo_full_name, str) or repo_full_name == "":
+        return
+    if pr_number is None:
+        return
+    rows = (
+        await session.execute(
+            select(PreviewDeploy).where(
+                PreviewDeploy.repo_full_name == repo_full_name,
+                PreviewDeploy.pr_number == pr_number,
+                PreviewDeploy.closed_at.is_(None),
+            )
+        )
+    ).scalars().all()
+    for row in rows:
+        await teardown_preview(session, row, orchestrator, traffic_router)
+    if rows:
+        await session.commit()
 
 
 def _app_config(install: GitHubAppInstall | None) -> GitHubAppConfigGet:
@@ -704,6 +734,13 @@ async def put_project_webhook_config(
             repo_full_name=row.repo_full_name,
             installation_id=mapping.installation_id,
         )
+        await verify_webhook_repo_claim(
+            session,
+            user=current_user,
+            project_id=project_id,
+            installation_id=mapping.installation_id,
+            repo_full_name=row.repo_full_name,
+        )
     result = _project_config(project_id, row, mapping)
     await session.commit()
     return result
@@ -731,6 +768,9 @@ async def put_project_github_installation(
         )
     mapping.installation_id = body.installation_id.strip()
     mapping.account_login = body.account_login
+    # Added before verification so the claim check can mint against the
+    # pending mapping (autoflush makes it visible to its lookup).
+    session.add(mapping)
     row = await session.get(GitHubWebhookConfig, project_id)
     if row is not None and row.enabled:
         await ensure_webhook_claim_available(
@@ -740,7 +780,13 @@ async def put_project_github_installation(
             repo_full_name=row.repo_full_name,
             installation_id=mapping.installation_id,
         )
-    session.add(mapping)
+        await verify_webhook_repo_claim(
+            session,
+            user=current_user,
+            project_id=project_id,
+            installation_id=mapping.installation_id,
+            repo_full_name=row.repo_full_name,
+        )
     result = GitHubAppInstallationLinkGet(
         project_id=project_id,
         installation_id=mapping.installation_id,
