@@ -1213,6 +1213,8 @@ class GitHubWebhookConfigSet(BaseModel):
     branch_filters: list[str] = Field(default_factory=list)
     preview_enabled: bool = False
     preview_ttl_seconds: int = Field(default=3600, ge=60)
+    installation_id: str | None = Field(default=None, max_length=64)
+    account_login: str | None = Field(default=None, max_length=128)
 
 
 class GitHubWebhookConfigGet(BaseModel):
@@ -1222,6 +1224,8 @@ class GitHubWebhookConfigGet(BaseModel):
     branch_filters: list[str]
     preview_enabled: bool
     preview_ttl_seconds: int
+    installation_id: str | None = None
+    account_login: str | None = None
 
 
 class GitHubWebhookDeliveryEntry(BaseModel):

@@ -49,7 +49,7 @@ def _stub_preview_worker(monkeypatch) -> dict[str, object]:
     """Capture the worker invoked by the webhook without running a real build."""
     captured: dict[str, object] = {}
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-xyz"
 
     async def fake_spawn(registry, job_id, worker, *worker_args) -> None:
@@ -454,7 +454,7 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
 
     monkeypatch.setenv("VELA_PUBLIC_ROUTE_DOMAIN", "example.test")
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-xyz"
 
     monkeypatch.setattr("app.api.routes.webhooks.installation_token", fake_token)
@@ -687,7 +687,7 @@ def test_token_network_failure_allows_same_delivery_retry(
     state = {"fail": True}
     captured: list[object] = []
 
-    async def flaky_token(session, project_id) -> str:
+    async def flaky_token(session, project_id, **kwargs) -> str:
         if state["fail"]:
             raise httpx.ConnectError("connection refused")
         return "inst-token-xyz"
@@ -729,7 +729,7 @@ def test_preview_quota_gate_fails_row_without_spawning(
     project_id = uuid.uuid4()
     captured: list[object] = []
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-xyz"
 
     async def capture_spawn(registry, job_id, worker, *worker_args) -> None:
@@ -786,7 +786,7 @@ def test_preview_storage_quota_gate_fails_row_without_spawning(
     project_id = uuid.uuid4()
     captured: list[object] = []
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-xyz"
 
     async def capture_spawn(registry, job_id, worker, *worker_args) -> None:

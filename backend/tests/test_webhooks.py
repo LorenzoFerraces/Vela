@@ -338,7 +338,7 @@ def test_push_triggers_git_source_deploy(
     asyncio.run(seed())
     captured: list[object] = []
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-push"
 
     async def capture_spawn(registry, job_id, worker, *worker_args) -> None:
@@ -412,7 +412,7 @@ def test_tag_push_is_ignored_without_branch_filters(
     asyncio.run(seed())
     captured: list[object] = []
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-push"
 
     async def capture_spawn(registry, job_id, worker, *worker_args) -> None:
@@ -476,7 +476,7 @@ def test_push_quota_gates_block_deploy(
     asyncio.run(seed())
     captured: list[object] = []
 
-    async def fake_token(session, project_id) -> str:
+    async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-push"
 
     async def capture_spawn(registry, job_id, worker, *worker_args) -> None:
@@ -1009,3 +1009,303 @@ def test_webhook_ignores_ambiguous_legacy_repo_match(
     response = _post_ping(api_client, "d-legacy-ambiguous", "org/repo", installation_id=None)
     assert response.json() == {"status": "ignored"}
     assert _landed_deliveries(db_session_factory, ["d-legacy-ambiguous"]) == []
+
+
+def test_webhook_rejects_supplied_invalid_installation_without_legacy_fallback(
+    api_client, db_session_factory
+) -> None:
+    import asyncio
+
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookConfig
+
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id,
+                    repo_full_name="org/repo",
+                    enabled=True,
+                    branch_filters=[],
+                    preview_enabled=False,
+                    preview_ttl_seconds=3600,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    for delivery_id, installation in (
+        ("d-invalid-empty", {}),
+        ("d-invalid-zero", {"id": 0}),
+        ("d-invalid-string", {"id": "not-a-number"}),
+    ):
+        payload = {
+            "installation": installation,
+            "repository": {"full_name": "org/repo"},
+        }
+        response = api_client.post(
+            "/webhooks/github",
+            content=json.dumps(payload, separators=(",", ":")).encode(),
+            headers=_headers(payload, "hook-secret", delivery_id, event="ping"),
+        )
+        assert response.json() == {"status": "ignored"}
+    assert _landed_deliveries(
+        db_session_factory,
+        ["d-invalid-empty", "d-invalid-zero", "d-invalid-string"],
+    ) == []
+
+    legacy = {"repository": {"full_name": "org/repo"}}
+    legacy_response = api_client.post(
+        "/webhooks/github",
+        content=json.dumps(legacy, separators=(",", ":")).encode(),
+        headers=_headers(legacy, "hook-secret", "d-legacy-valid", event="ping"),
+    )
+    assert legacy_response.json() == {"status": "received"}
+
+    null_installation = {"installation": None, "repository": {"full_name": "org/repo"}}
+    null_response = api_client.post(
+        "/webhooks/github",
+        content=json.dumps(null_installation, separators=(",", ":")).encode(),
+        headers=_headers(
+            null_installation, "hook-secret", "d-legacy-null", event="ping"
+        ),
+    )
+    assert null_response.json() == {"status": "received"}
+
+
+def test_project_webhook_config_saves_installation_atomically(
+    api_client, db_session_factory, seeded_user
+) -> None:
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubAppInstallationId
+
+    async def seed() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            assert user is not None
+            project_id = await get_personal_project_id(session, user)
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+            return project_id
+
+    project_id = asyncio.run(seed())
+    url = f"/api/projects/{project_id}/github-webhook"
+    body = {
+        "repo_full_name": "org/repo",
+        "enabled": True,
+        "branch_filters": [],
+        "preview_enabled": False,
+        "preview_ttl_seconds": 3600,
+        "installation_id": "987",
+        "account_login": "org",
+    }
+    put = api_client.put(url, json=body)
+    assert put.status_code == 200
+    assert put.json()["installation_id"] == "987"
+    assert put.json()["account_login"] == "org"
+    assert api_client.get(url).json() == put.json()
+
+    async def check_mapping() -> None:
+        async with db_session_factory() as session:
+            mapping = (
+                await session.execute(
+                    select(GitHubAppInstallationId).where(
+                        GitHubAppInstallationId.project_id == project_id
+                    )
+                )
+            ).scalar_one()
+            assert mapping.installation_id == "987"
+
+    asyncio.run(check_mapping())
+
+
+def test_competing_project_cannot_block_installation_repo_route(
+    api_client, db_session_factory, seeded_user, provision_user
+) -> None:
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import GitHubAppInstall, GitHubWebhookDelivery
+
+    other_user, other_token = provision_user("competing-webhook@example.com")
+
+    async def seed() -> tuple[uuid.UUID, uuid.UUID]:
+        async with db_session_factory() as session:
+            owner = await session.get(User, seeded_user.id)
+            other = await session.get(User, other_user.id)
+            assert owner is not None and other is not None
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret("hook-secret"),
+                )
+            )
+            await session.commit()
+            return (
+                await get_personal_project_id(session, owner),
+                await get_personal_project_id(session, other),
+            )
+
+    project_a, project_b = asyncio.run(seed())
+    config_body = {
+        "repo_full_name": "org/repo",
+        "enabled": True,
+        "branch_filters": [],
+        "preview_enabled": False,
+        "preview_ttl_seconds": 3600,
+        "installation_id": "987",
+    }
+    claimed = api_client.put(
+        f"/api/projects/{project_a}/github-webhook", json=config_body
+    )
+    assert claimed.status_code == 200
+
+    with TestClient(api_client.app) as other_client:
+        other_client.headers["Authorization"] = f"Bearer {other_token}"
+        competing = other_client.put(
+            f"/api/projects/{project_b}/github-webhook", json=config_body
+        )
+        assert competing.status_code == 409
+        assert "already routed" in competing.json()["detail"].lower()
+
+    response = _post_ping(api_client, "d-claim-protected", "org/repo")
+    assert response.json() == {"status": "received"}
+
+    async def delivery_project() -> uuid.UUID:
+        async with db_session_factory() as session:
+            row = (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id == "d-claim-protected"
+                    )
+                )
+            ).scalar_one()
+            return row.project_id
+
+    assert asyncio.run(delivery_project()) == project_a
+
+
+def test_webhook_forced_exchange_preserves_retry_after_warm_cache(
+    api_client, db_session_factory, monkeypatch
+) -> None:
+    import asyncio
+
+    import httpx
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    from app.core import github_app
+    from app.core.security.secrets import encrypt_secret
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
+
+    github_app._clear_token_cache()
+    project_id = uuid.uuid4()
+    pem = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("utf-8")
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="12345",
+                private_key_encrypted=encrypt_secret(pem),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            session.add(
+                GitHubWebhookConfig(
+                    project_id=project_id,
+                    repo_full_name="org/repo",
+                    enabled=True,
+                    branch_filters=[],
+                    preview_enabled=False,
+                    preview_ttl_seconds=3600,
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    state = {"fail": False}
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if state["fail"]:
+            raise httpx.ConnectError("GitHub unavailable")
+        return httpx.Response(201, json={"token": "ghs_fresh"})
+
+    original = httpx.AsyncClient
+
+    def patched_client(*args: object, **kwargs: object) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)  # type: ignore[assignment]
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(github_app.httpx, "AsyncClient", patched_client)
+
+    async def warm_cache() -> str:
+        async with db_session_factory() as session:
+            return await github_app.installation_token(session, project_id)
+
+    assert asyncio.run(warm_cache()) == "ghs_fresh"
+    assert len(requests) == 1
+
+    payload = {
+        "installation": {"id": 987},
+        "repository": {
+            "full_name": "org/repo",
+            "clone_url": "https://github.com/org/repo.git",
+        },
+        "ref": "refs/heads/main",
+        "after": "abc123def456",
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    headers = _headers(payload, "hook-secret", "d-warm-cache-retry", event="push")
+
+    state["fail"] = True
+    failed = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert failed.status_code == 503
+    assert failed.json()["status"] == "failed"
+    assert len(requests) == 2
+    assert _landed_deliveries(db_session_factory, ["d-warm-cache-retry"]) == []
+
+    state["fail"] = False
+    retried = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert retried.status_code == 200
+    assert retried.json()["status"] == "received"
+    assert len(requests) == 3
+    assert len(_landed_deliveries(db_session_factory, ["d-warm-cache-retry"])) == 1
+    github_app._clear_token_cache()

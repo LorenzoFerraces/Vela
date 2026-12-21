@@ -3,7 +3,6 @@ import {
   formatApiError,
   getWebhookConfig,
   listWebhookDeliveries,
-  setInstallationLink,
   setWebhookConfig,
   type WebhookDeliveryPublic,
 } from '../../api/client'
@@ -61,7 +60,7 @@ export default function WebhookSettings({ projectId }: Props) {
         if (cancelled) return
         setForm({
           repo: config.repo_full_name ?? '',
-          installationId: '',
+          installationId: config.installation_id ?? '',
           branchFilters: config.branch_filters.join(', '),
           enabled: config.enabled,
           previewEnabled: config.preview_enabled,
@@ -115,11 +114,8 @@ export default function WebhookSettings({ projectId }: Props) {
           .filter((branch) => branch !== ''),
         preview_enabled: form.previewEnabled,
         preview_ttl_seconds: ttl,
+        installation_id: form.installationId.trim(),
       })
-      const installationId = form.installationId.trim()
-      if (installationId !== '') {
-        await setInstallationLink(projectId, { installation_id: installationId })
-      }
       setSaved(true)
     } catch (saveError: unknown) {
       setError(formatApiError(saveError))

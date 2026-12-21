@@ -6,7 +6,7 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -51,6 +51,10 @@ from app.core.github_app import (
     verify_github_signature,
     verify_installation_target,
 )
+from app.core.github_webhooks import (
+    ensure_webhook_claim_available,
+    resolve_webhook_config,
+)
 from app.core.models import DeployConfig
 from app.core.previews import preview_deploy_config, teardown_preview
 from app.core.projects.repository import require_owner
@@ -71,62 +75,6 @@ from app.db.models import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-
-async def _resolve_webhook_config(
-    session: AsyncSession, install: GitHubAppInstall, body: dict[str, Any]
-) -> GitHubWebhookConfig | None:
-    """Find the enabled project config for this App-level delivery."""
-    repo_full_name = str((body.get("repository") or {}).get("full_name") or "")
-    if repo_full_name == "":
-        logger.info("Ignoring GitHub delivery with no repository full name")
-        return None
-    installation_id = str((body.get("installation") or {}).get("id") or "")
-    if installation_id:
-        # An installation is per GitHub account, so several projects may share
-        # one installation ID. Only a unique (installation, repo) match resolves.
-        matches = (
-            await session.execute(
-                select(GitHubWebhookConfig)
-                .join(
-                    GitHubAppInstallationId,
-                    GitHubAppInstallationId.project_id
-                    == GitHubWebhookConfig.project_id,
-                )
-                .where(
-                    GitHubAppInstallationId.app_install_id == install.id,
-                    GitHubAppInstallationId.installation_id == installation_id,
-                    GitHubWebhookConfig.repo_full_name == repo_full_name,
-                    GitHubWebhookConfig.enabled.is_(True),
-                )
-            )
-        ).scalars().all()
-        if len(matches) == 1:
-            return matches[0]
-        logger.info(
-            "Ignoring GitHub delivery for installation %s repo %s: %d matching configs",
-            installation_id,
-            repo_full_name,
-            len(matches),
-        )
-        return None
-    # ponytail: legacy payloads without an installation resolve by unique repo.
-    legacy_rows = (
-        await session.execute(
-            select(GitHubWebhookConfig).where(
-                GitHubWebhookConfig.repo_full_name == repo_full_name,
-                GitHubWebhookConfig.enabled.is_(True),
-            )
-        )
-    ).scalars().all()
-    if len(legacy_rows) == 1:
-        return legacy_rows[0]
-    logger.info(
-        "Ignoring legacy GitHub delivery for repo %s: %d matching configs",
-        repo_full_name,
-        len(legacy_rows),
-    )
-    return None
 
 
 @router.post("/webhooks/github", response_model=None)
@@ -165,9 +113,10 @@ async def github_webhook(
         )
 
     body = json.loads(payload)
-    config = await _resolve_webhook_config(session, install, body)
-    if config is None:
+    resolved = await resolve_webhook_config(session, install, body)
+    if resolved is None:
         return {"status": "ignored"}
+    config = resolved.config
     project_id = config.project_id
     repo_full_name = config.repo_full_name
 
@@ -204,7 +153,12 @@ async def github_webhook(
     token_error: Exception | None = None
     if preview_action or push_action:
         try:
-            token = await installation_token(session, project_id)
+            token = await installation_token(
+                session,
+                project_id,
+                installation_id=resolved.installation_id,
+                force_refresh=True,
+            )
         except Exception as exc:  # noqa: BLE001 — deliberate boundary: any mint failure becomes a failed delivery, no exception escapes the receiver
             token_error = exc
             logger.warning("Installation token unavailable for %s: %s", delivery_id, exc)
@@ -627,20 +581,36 @@ async def put_github_app_config(
 ) -> GitHubAppConfigGet:
     """Store the App credentials encrypted at rest and return metadata only."""
     install = (await session.execute(select(GitHubAppInstall))).scalar_one_or_none()
+    now = datetime.now(UTC)
     if install is None:
-        install = GitHubAppInstall(connected_at=datetime.now(UTC))
+        install = GitHubAppInstall(connected_at=now)
     install.app_id = body.app_id
     install.slug = body.slug
     install.private_key_encrypted = encrypt_secret(body.private_key)
     install.webhook_secret_encrypted = encrypt_secret(body.webhook_secret)
+    install.updated_at = now
     session.add(install)
     result = _app_config(install)
     await session.commit()
     return result
 
 
+async def _project_mapping(
+    session: AsyncSession, project_id: uuid.UUID
+) -> GitHubAppInstallationId | None:
+    return (
+        await session.execute(
+            select(GitHubAppInstallationId).where(
+                GitHubAppInstallationId.project_id == project_id
+            )
+        )
+    ).scalar_one_or_none()
+
+
 def _project_config(
-    project_id: uuid.UUID, row: GitHubWebhookConfig | None
+    project_id: uuid.UUID,
+    row: GitHubWebhookConfig | None,
+    mapping: GitHubAppInstallationId | None = None,
 ) -> GitHubWebhookConfigGet:
     return GitHubWebhookConfigGet(
         project_id=project_id,
@@ -649,6 +619,8 @@ def _project_config(
         branch_filters=list(row.branch_filters) if row is not None else [],
         preview_enabled=row.preview_enabled if row is not None else False,
         preview_ttl_seconds=row.preview_ttl_seconds if row is not None else 3600,
+        installation_id=mapping.installation_id if mapping is not None else None,
+        account_login=mapping.account_login if mapping is not None else None,
     )
 
 
@@ -657,6 +629,13 @@ async def _require_owner_or_admin(
 ) -> None:
     if user.role != UserRole.ADMIN:
         await require_owner(session, project_id=project_id, user_id=user.id)
+
+
+async def _locked_install(session: AsyncSession) -> GitHubAppInstall | None:
+    """Serialize routing-setting writes across projects via the App singleton."""
+    return (
+        await session.execute(select(GitHubAppInstall).with_for_update())
+    ).scalar_one_or_none()
 
 
 @router.get(
@@ -669,7 +648,8 @@ async def get_project_webhook_config(
 ) -> GitHubWebhookConfigGet:
     await _require_owner_or_admin(session, project_id, current_user)
     row = await session.get(GitHubWebhookConfig, project_id)
-    return _project_config(project_id, row)
+    mapping = await _project_mapping(session, project_id)
+    return _project_config(project_id, row, mapping)
 
 
 @router.put(
@@ -681,10 +661,34 @@ async def put_project_webhook_config(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db)],
 ) -> GitHubWebhookConfigGet:
+    """Save project webhook settings and its installation link atomically."""
     await _require_owner_or_admin(session, project_id, current_user)
+    install = await _locked_install(session)
     row = await session.get(GitHubWebhookConfig, project_id)
     if row is None:
         row = GitHubWebhookConfig(project_id=project_id)
+    mapping = await _project_mapping(session, project_id)
+    if "installation_id" in body.model_fields_set:
+        new_installation_id = (body.installation_id or "").strip()
+        if new_installation_id == "":
+            if mapping is not None:
+                await session.delete(mapping)
+            mapping = None
+        else:
+            if install is None:
+                raise GitHubAppNotConfiguredError("GitHub App is not configured")
+            changed = mapping is None or mapping.installation_id != new_installation_id
+            if mapping is None:
+                mapping = GitHubAppInstallationId(
+                    app_install_id=install.id, project_id=project_id
+                )
+            else:
+                mapping.app_install_id = install.id
+            mapping.installation_id = new_installation_id
+            if "account_login" in body.model_fields_set or changed:
+                mapping.account_login = body.account_login
+            session.add(mapping)
+
     row.repo_full_name = body.repo_full_name
     row.enabled = body.enabled
     row.branch_filters = list(body.branch_filters)
@@ -692,7 +696,15 @@ async def put_project_webhook_config(
     row.preview_ttl_seconds = body.preview_ttl_seconds
     row.created_by_user_id = current_user.id
     session.add(row)
-    result = _project_config(project_id, row)
+    if row.enabled and mapping is not None:
+        await ensure_webhook_claim_available(
+            session,
+            app_install_id=mapping.app_install_id,
+            project_id=project_id,
+            repo_full_name=row.repo_full_name,
+            installation_id=mapping.installation_id,
+        )
+    result = _project_config(project_id, row, mapping)
     await session.commit()
     return result
 
@@ -709,22 +721,25 @@ async def put_project_github_installation(
 ) -> GitHubAppInstallationLinkGet:
     """Link the GitHub App installation that mints tokens for a project's webhooks."""
     await _require_owner_or_admin(session, project_id, current_user)
-    install = (await session.execute(select(GitHubAppInstall))).scalar_one_or_none()
+    install = await _locked_install(session)
     if install is None:
         raise GitHubAppNotConfiguredError("GitHub App is not configured")
-    mapping = (
-        await session.execute(
-            select(GitHubAppInstallationId).where(
-                GitHubAppInstallationId.project_id == project_id
-            )
-        )
-    ).scalar_one_or_none()
+    mapping = await _project_mapping(session, project_id)
     if mapping is None:
         mapping = GitHubAppInstallationId(
             app_install_id=install.id, project_id=project_id
         )
     mapping.installation_id = body.installation_id.strip()
     mapping.account_login = body.account_login
+    row = await session.get(GitHubWebhookConfig, project_id)
+    if row is not None and row.enabled:
+        await ensure_webhook_claim_available(
+            session,
+            app_install_id=mapping.app_install_id,
+            project_id=project_id,
+            repo_full_name=row.repo_full_name,
+            installation_id=mapping.installation_id,
+        )
     session.add(mapping)
     result = GitHubAppInstallationLinkGet(
         project_id=project_id,

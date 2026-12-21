@@ -13,6 +13,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core import github_app
@@ -247,3 +248,115 @@ def test_installation_token_is_cached_until_expiry(
     github_app._clear_token_cache()
     assert asyncio.run(call()) == "ghs_cached"
     assert len(requests) == 2
+
+
+def test_installation_token_cache_invalidates_when_app_credentials_change(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="12345",
+                private_key_encrypted=encrypt_secret(_rsa_pem()),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json={"token": f"ghs_token_{len(requests)}"})
+
+    original = httpx.AsyncClient
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(github_app.httpx, "AsyncClient", patched_client)
+
+    async def call() -> str:
+        async with db_session_factory() as session:
+            return await github_app.installation_token(session, project_id)
+
+    assert asyncio.run(call()) == "ghs_token_1"
+    assert asyncio.run(call()) == "ghs_token_1"
+    assert len(requests) == 1
+
+    async def replace_credentials() -> None:
+        async with db_session_factory() as session:
+            install = (await session.execute(select(GitHubAppInstall))).scalar_one()
+            install.app_id = "67890"
+            install.private_key_encrypted = encrypt_secret(_rsa_pem())
+            await session.commit()
+
+    asyncio.run(replace_credentials())
+    assert asyncio.run(call()) == "ghs_token_2"
+    assert len(requests) == 2
+    assertion = requests[1].headers["Authorization"].removeprefix("Bearer ")
+    claims = jwt.decode(assertion, options={"verify_signature": False})
+    assert claims["iss"] == "67890"
+
+
+def test_installation_token_rejects_unexpected_installation(
+    db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            install = GitHubAppInstall(
+                app_id="12345",
+                private_key_encrypted=encrypt_secret(_rsa_pem()),
+                webhook_secret_encrypted=encrypt_secret("hook-secret"),
+            )
+            session.add(install)
+            await session.flush()
+            session.add(
+                GitHubAppInstallationId(
+                    app_install_id=install.id,
+                    project_id=project_id,
+                    installation_id="987",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(201, json={"token": "unexpected"})
+
+    original = httpx.AsyncClient
+
+    def patched_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(github_app.httpx, "AsyncClient", patched_client)
+
+    async def call() -> str:
+        async with db_session_factory() as session:
+            return await github_app.installation_token(
+                session, project_id, installation_id="111"
+            )
+
+    with pytest.raises(GitHubAppNotConfiguredError):
+        asyncio.run(call())
+    assert requests == []
