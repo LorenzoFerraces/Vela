@@ -16,6 +16,7 @@ type Props = {
 
 type FormState = {
   repo: string
+  installationId: string
   branchFilters: string
   enabled: boolean
   previewEnabled: boolean
@@ -24,6 +25,7 @@ type FormState = {
 
 const initialForm: FormState = {
   repo: '',
+  installationId: '',
   branchFilters: '',
   enabled: false,
   previewEnabled: false,
@@ -58,6 +60,7 @@ export default function WebhookSettings({ projectId }: Props) {
         if (cancelled) return
         setForm({
           repo: config.repo_full_name ?? '',
+          installationId: config.installation_id ?? '',
           branchFilters: config.branch_filters.join(', '),
           enabled: config.enabled,
           previewEnabled: config.preview_enabled,
@@ -111,6 +114,7 @@ export default function WebhookSettings({ projectId }: Props) {
           .filter((branch) => branch !== ''),
         preview_enabled: form.previewEnabled,
         preview_ttl_seconds: ttl,
+        installation_id: form.installationId.trim(),
       })
       setSaved(true)
     } catch (saveError: unknown) {
@@ -167,6 +171,16 @@ export default function WebhookSettings({ projectId }: Props) {
                 disabled={busy}
                 placeholder="org/repo"
                 onChange={(event) => update('repo', event.target.value)}
+              />
+            </label>
+            <label className="teams-page__field teams-page__field--grow">
+              Installation ID
+              <input
+                className="teams-page__input"
+                value={form.installationId}
+                disabled={busy}
+                placeholder="GitHub App installation ID"
+                onChange={(event) => update('installationId', event.target.value)}
               />
             </label>
             <label className="teams-page__field teams-page__field--grow">

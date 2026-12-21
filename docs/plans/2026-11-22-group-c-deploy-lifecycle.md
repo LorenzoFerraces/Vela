@@ -684,7 +684,7 @@ git commit -m "feat(deploy): add config dry-run and patch update"
 
 **Interfaces:**
 - Consumes: `GitHubAppInstall`, `GitHubWebhookConfig`, `GitHubWebhookDelivery`, `encrypt_secret`/`decrypt_secret`, `spawn_deploy_worker`.
-- Produces: `installation_token(session, project_id) -> str`, `verify_github_signature(payload, secret, signature) -> bool`, `POST /webhooks/github/{project_id}`.
+- Produces: `installation_token(session, project_id) -> str`, `verify_github_signature(payload, secret, signature) -> bool`, `verify_installation_target(target_type, target_id, app_id) -> bool`, `POST /webhooks/github`.
 
 - [ ] **Step 1: Write failing tests** in `backend/tests/test_webhooks.py`
 
@@ -721,7 +721,7 @@ def test_webhook_rejects_bad_signature(api_client, db_session_factory) -> None:
             await session.commit()
 
     asyncio.run(seed())
-    response = api_client.post("/webhooks/github/00000000-0000-0000-0000-000000000001", content=b"{}", headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Delivery": "d1", "X-GitHub-Event": "push"})
+    response = api_client.post("/webhooks/github", content=b"{}", headers={"X-Hub-Signature-256": "sha256=bad", "X-GitHub-Delivery": "d1", "X-GitHub-Event": "push"})
     assert response.status_code == 400
 
 
@@ -749,7 +749,7 @@ def test_webhook_dedups_delivery_ids(api_client, db_session_factory) -> None:
     payload = {"repository": {"full_name": "org/repo"}, "ref": "refs/heads/main"}
     body = json.dumps(payload, separators=(",", ":")).encode()
     headers = _headers(payload, "hook-secret", "d-up-1")
-    url = f"/webhooks/github/{project_id}"
+    url = "/webhooks/github"
     first = api_client.post(url, content=body, headers=headers)
     second = api_client.post(url, content=body, headers=headers)
     assert first.json()["status"] == "received"
@@ -819,10 +819,14 @@ async def installation_token(session: AsyncSession, project_id: uuid.UUID) -> st
 
 - [ ] **Step 4: Implement the webhook receiver** in `backend/app/api/routes/webhooks.py`
 
+> Historical: the per-project receiver below is superseded by the single-endpoint design in
+> `docs/specs/2026-12-02-github-webhook-demux-design.md` (`POST /webhooks/github`, project resolved
+> from the installation and repository). Keep the snippet for history only.
+
 ```python
 router = APIRouter()
 
-@router.post("/webhooks/github/{project_id}")
+@router.post("/webhooks/github")
 async def github_webhook(
     project_id: uuid.UUID,
     request: Request,

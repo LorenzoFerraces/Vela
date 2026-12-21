@@ -59,6 +59,7 @@ export {
   getWebhookConfig,
   listWebhookDeliveries,
   setGithubAppConfig,
+  setInstallationLink,
   setWebhookConfig,
 } from './githubApp'
 

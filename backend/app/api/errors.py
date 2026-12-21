@@ -78,6 +78,7 @@ from app.core.exceptions import (
     VelaError,
     VolumeUploadNotFoundError,
     WebhookReplayError,
+    WebhookRouteConflictError,
     WebhookSignatureError,
 )
 
@@ -215,6 +216,7 @@ def register_exception_handlers(app) -> None:
     @app.exception_handler(ContainerNotRunningError)
     @app.exception_handler(DuplicateDockerfileNameError)
     @app.exception_handler(DuplicateStackNameError)
+    @app.exception_handler(WebhookRouteConflictError)
     async def conflict_handler(_request: Request, exc: VelaError) -> JSONResponse:
         """
         Map a domain conflict error to an HTTP 409 Conflict JSON response.

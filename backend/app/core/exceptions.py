@@ -500,5 +500,9 @@ class WebhookReplayError(VelaError):
     """A webhook delivery id was seen before."""
 
 
+class WebhookRouteConflictError(VelaError):
+    """Another project already routes the same repository for that installation."""
+
+
 class PreviewSecretForbiddenError(VelaError):
     """A preview deploy attempted to use a production secret or env value."""
