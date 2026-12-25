@@ -150,6 +150,7 @@ jobs:
     timeout-minutes: 15
     # Dummy secrets so require_deployment_secrets() allows startup; VELA_E2E stays unset.
     env:
+      COMPOSE_PROJECT_NAME: vela-ci-smoke
       VELA_AUTH_SECRET: ci-smoke-secret-not-for-production
       VELA_TOKEN_ENCRYPTION_KEY: aOyEhMsO-WUBHiLPBAR4NcnmSPrdGMF9TEzmyvG2jXs=
     steps:
@@ -158,14 +159,43 @@ jobs:
         run: docker compose -f docker-compose.yml config -q
       - name: Build and start stack
         run: docker compose up -d --build
-      - name: Wait for API health
+      - name: Wait for web readiness
         run: |
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8081/api/health >/dev/null; then exit 0; fi
+            if curl -fsS http://127.0.0.1:8081/api/health >/dev/null \
+              && curl -fsS http://127.0.0.1:8081/ >/dev/null; then exit 0; fi
             sleep 5
           done
-          docker compose ps
+          docker compose ps -a
           exit 1
+      - name: Smoke GitHub webhook proxy
+        run: |
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8081/webhooks/github)" = "405"
+          status=$(curl -sS -o /tmp/vela-webhook-body.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:8081/webhooks/github \
+            -H 'Content-Type: application/json' \
+            -H 'X-GitHub-Event: ping' \
+            -H 'X-GitHub-Delivery: ci-smoke' \
+            --data '{}')
+          test "$status" = "503"
+          python3 - <<'PY'
+          import json
+          with open("/tmp/vela-webhook-body.json") as body_file:
+              assert json.load(body_file) == {"detail": "GitHub App is not configured"}
+          PY
+      - name: Verify migration round-trip in isolated database
+        run: |
+          docker compose exec -T postgres sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" createdb -h 127.0.0.1 -U "$POSTGRES_USER" vela_migration_smoke'
+          migration_url="postgresql+asyncpg://${POSTGRES_USER:-vela}:${POSTGRES_PASSWORD:-vela}@postgres:5432/vela_migration_smoke"
+          run_migration() {
+            docker compose run --rm --no-deps \
+              -e VELA_DATABASE_URL="$migration_url" migrate "$@"
+          }
+          run_migration alembic upgrade head
+          run_migration alembic downgrade 0028_webhook_delivery_null
+          run_migration alembic upgrade head
+          run_migration alembic downgrade 0027_group_c_lifecycle
+          run_migration alembic upgrade head
       - name: Tear down
         if: always()
         run: docker compose down -v
