@@ -6,7 +6,8 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated
+from types import SimpleNamespace
+from typing import Annotated, cast
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -59,7 +60,11 @@ from app.core.github_webhooks import (
     verify_webhook_repo_claim,
 )
 from app.core.models import DeployConfig
-from app.core.previews import preview_deploy_config, teardown_preview
+from app.core.previews import (
+    preview_deploy_config,
+    remove_preview_resources,
+    teardown_preview,
+)
 from app.core.projects.repository import require_owner
 from app.core.quotas import (
     enforce_team_compute_capacity,
@@ -511,14 +516,34 @@ async def _run_preview_worker(
     )
     job = await registry.get(job_id)
     async with session_factory() as session:
-        row = await session.get(PreviewDeploy, preview_id)
+        row = (await session.execute(
+            select(PreviewDeploy)
+            .where(PreviewDeploy.id == preview_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
         if row is None:
             return
+        expected_head_sha = str(body.git_branch or "")
         if job is not None and job.status == "succeeded":
             result = job.result or {}
             container = result.get("container") or {}
-            row.container_id = container.get("id")
-            row.container_name = container.get("name")
+            container_id = container.get("id")
+            container_name = container.get("name")
+            if expected_head_sha and row.head_sha != expected_head_sha:
+                # A newer build owns this row; remove only this build's
+                # landed resources and leave the new build untouched.
+                await session.commit()
+                landed = cast(PreviewDeploy, SimpleNamespace(
+                    id=preview_id,
+                    container_id=container_id,
+                    container_name=container_name,
+                    route_host=None,
+                ))
+                await remove_preview_resources(landed, orchestrator, traffic_router)
+                return
+            row.container_id = container_id
+            row.container_name = container_name
             if row.closed_at is not None or row.status == "close_pending":
                 # Closed mid-build (TTL/PR close): tear down what just landed.
                 # Failed removal stays close_pending with no closed_at for GC.
@@ -538,7 +563,8 @@ async def _run_preview_worker(
             row.public_url = result.get("public_url")
             row.status = "deployed"
         elif row.closed_at is None and row.status != "close_pending":
-            row.status = "failed"
+            if not expected_head_sha or row.head_sha == expected_head_sha:
+                row.status = "failed"
         await session.commit()
 
 

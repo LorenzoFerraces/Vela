@@ -8,7 +8,7 @@ import hmac
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import httpx
@@ -1401,3 +1401,235 @@ def test_preview_worker_failed_teardown_stays_close_pending(
     assert row.closed_at is None
     assert row.container_id == "fresh-container"
     assert row.container_name == "pr-21-abc-fresh"
+
+
+def test_gc_does_not_overwrite_concurrent_reopen(db_session_factory) -> None:
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=61, head_sha="oldsha", container_id="old-container",
+                container_name="pr-61-old",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="close_pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    reopened = {"done": False}
+
+    async def remove_and_reopen(container_id: str, *, force: bool = False) -> None:
+        assert container_id == "old-container"
+        async with db_session_factory() as other:
+            row = (await other.execute(
+                select(PreviewDeploy).where(PreviewDeploy.id == preview_id)
+            )).scalar_one()
+            row.status = "pending"
+            row.head_sha = "newsha"
+            row.closed_at = None
+            row.container_id = "new-container"
+            row.container_name = "pr-61-new"
+            row.expires_at = datetime.now(UTC) + timedelta(hours=1)
+            await other.commit()
+        reopened["done"] = True
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = remove_and_reopen
+    router = AsyncMock()
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(session, orchestrator, router)
+
+    swept = asyncio.run(sweep())
+    assert reopened["done"] is True
+    assert swept == 0
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return row.status, row.closed_at, row.head_sha, row.container_id
+
+    assert asyncio.run(read_row()) == (
+        "pending", None, "newsha", "new-container"
+    )
+
+
+def test_preview_worker_locks_and_refreshes_row_before_commit(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=62, head_sha="abc", expires_at=datetime.now(UTC),
+                status="pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+
+    class StaleSessionFactory:
+        def __init__(self) -> None:
+            self._cm = None
+            self._session = None
+            self._stale = None
+
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            self._cm = db_session_factory()
+            self._session = await self._cm.__aenter__()
+            self._stale = await self._session.get(PreviewDeploy, preview_id)
+            async with db_session_factory() as closer:
+                row = (await closer.execute(
+                    select(PreviewDeploy).where(PreviewDeploy.id == preview_id)
+                )).scalar_one()
+                row.status = "closed"
+                row.closed_at = datetime.now(UTC)
+                await closer.commit()
+            return self._session
+
+        async def __aexit__(self, *args):
+            assert self._cm is not None
+            return await self._cm.__aexit__(*args)
+
+    removed: list[str] = []
+    removed_routes: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed.append(container_id)
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = spy_remove
+    router = AsyncMock()
+    router.remove_route = spy_remove_route
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="succeeded",
+            result={
+                "container": {"id": "fresh-container", "name": "pr-62-abc-fresh"},
+                "public_url": "https://pr.example.test/",
+            },
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git", git_branch="abc"
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", cast(Any, StaleSessionFactory()), body,
+            project_id, [], uuid.uuid4(), orchestrator, router, AsyncMock(),
+            "inst-token-xyz", "pr-", preview_id,
+        )
+    )
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return row.status, row.closed_at, row.container_id, row.public_url
+
+    status, closed_at, container_id, public_url = asyncio.run(read_row())
+    assert status == "closed"
+    assert closed_at is not None
+    assert removed == ["fresh-container"]
+    assert removed_routes == ["pr-62-abc-fresh"]
+    assert container_id == "fresh-container"
+    assert public_url is None
+
+
+def test_preview_worker_leaves_newer_build_on_same_row_untouched(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=63, head_sha="newsha", expires_at=datetime.now(UTC),
+                status="pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    removed: list[str] = []
+    removed_routes: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed.append(container_id)
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = spy_remove
+    router = AsyncMock()
+    router.remove_route = spy_remove_route
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="succeeded",
+            result={
+                "container": {"id": "old-container", "name": "pr-63-oldsha-fresh"},
+                "public_url": "https://old.example.test/",
+            },
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git", git_branch="oldsha"
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", db_session_factory, body, project_id, [],
+            uuid.uuid4(), orchestrator, router, AsyncMock(), "inst-token-xyz",
+            "pr-", preview_id,
+        )
+    )
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return (
+                row.status, row.head_sha, row.container_id,
+                row.container_name, row.public_url, row.closed_at,
+            )
+
+    assert removed == ["old-container"]
+    assert removed_routes == ["pr-63-oldsha-fresh"]
+    assert asyncio.run(read_row()) == (
+        "pending", "newsha", None, None, None, None
+    )

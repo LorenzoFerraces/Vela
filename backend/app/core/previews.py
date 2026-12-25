@@ -89,26 +89,53 @@ async def collect_expired_previews(
 ) -> int:
     now = datetime.now(UTC)
     rows = (await session.execute(
-        select(PreviewDeploy).where(
+        select(PreviewDeploy)
+        .where(
             PreviewDeploy.closed_at.is_(None),
             or_(
                 PreviewDeploy.expires_at <= now,
                 PreviewDeploy.status == "close_pending",
             ),
         )
+        .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )).scalars().all()
+    processed = 0
     for row in rows:
-        terminal_status = "closed" if row.status == "close_pending" else "expired"
-        await teardown_preview(
-            session, row, orchestrator, traffic_router, status=terminal_status
-        )
+        cleanup_ok = await remove_preview_resources(row, orchestrator, traffic_router)
+        still_candidate = (await session.execute(
+            select(PreviewDeploy)
+            .where(
+                PreviewDeploy.id == row.id,
+                PreviewDeploy.closed_at.is_(None),
+                or_(
+                    PreviewDeploy.expires_at <= now,
+                    PreviewDeploy.status == "close_pending",
+                ),
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if still_candidate is None:
+            continue
+        if cleanup_ok:
+            row.status = "closed" if row.status == "close_pending" else "expired"
+            row.closed_at = datetime.now(UTC)
+        else:
+            row.status = "close_pending"
+            row.closed_at = None
+        processed += 1
 
     pending_receipts = (await session.execute(
-        select(GitHubWebhookDelivery).where(
+        select(GitHubWebhookDelivery)
+        .where(
             GitHubWebhookDelivery.event == "pull_request",
             GitHubWebhookDelivery.action == "closed",
             GitHubWebhookDelivery.status == "close_pending",
         )
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
     )).scalars().all()
     for receipt in pending_receipts:
         repo_full_name = normalize_repo_full_name(receipt.repo_full_name or "")
@@ -132,4 +159,4 @@ async def collect_expired_previews(
         else:
             receipt.error = "Preview cleanup is still pending"
     await session.commit()
-    return len(rows)
+    return processed
