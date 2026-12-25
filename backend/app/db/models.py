@@ -842,5 +842,5 @@ class PreviewDeploy(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cleanup_queue: Mapped[list[dict[str, str | None]] | None] = mapped_column(
-        JSON, nullable=True
+        JSON(none_as_null=True), nullable=True
     )

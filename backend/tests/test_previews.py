@@ -1885,3 +1885,15 @@ def test_stale_build_cleanup_failure_persists_and_gc_preserves_new_preview(
     assert asyncio.run(read_row()) == (
         "pending", "abc", new_name, None, None, None, None
     )
+
+    async def queue_is_sql_null() -> bool:
+        async with db_session_factory() as session:
+            row_id = (await session.execute(
+                select(PreviewDeploy.id).where(
+                    PreviewDeploy.id == preview_id,
+                    PreviewDeploy.cleanup_queue.is_(None),
+                )
+            )).scalar_one_or_none()
+            return row_id is not None
+
+    assert asyncio.run(queue_is_sql_null()) is True
