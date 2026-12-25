@@ -95,6 +95,23 @@ def _seed_webhook(
     asyncio.run(seed())
 
 
+def _seed_install(db_session_factory) -> None:
+    from app.core.security.secrets import encrypt_secret
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubAppInstall(
+                    app_id="123",
+                    private_key_encrypted=encrypt_secret("pem"),
+                    webhook_secret_encrypted=encrypt_secret(WEBHOOK_SECRET),
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+
+
 def _pr_payload(action: str, sha: str, ref: str) -> tuple[dict, bytes]:
     payload = {
         "action": action,
@@ -627,7 +644,7 @@ def test_closed_pr_after_relink_still_tears_down_preview(
         content=body,
         headers=_headers(payload, "pull_request", "pr-relink-close"),
     )
-    assert response.json() == {"status": "ignored"}
+    assert response.json() == {"status": "received"}
 
     async def rows() -> dict[int, PreviewDeploy]:
         async with db_session_factory() as session:
@@ -746,12 +763,12 @@ def test_collect_expired_previews_retries_failed_removals(db_session_factory) ->
     result = asyncio.run(run())
     assert result["first_swept"] == 2
     assert result["stuck_closed"] is False
-    assert result["stuck_status"] == "pending"
+    assert result["stuck_status"] == "close_pending"
     assert result["ok_closed"] is True
     assert result["ok_status"] == "expired"
     assert result["second_swept"] == 1
     assert result["stuck_closed_after_retry"] is True
-    assert result["stuck_status_after_retry"] == "expired"
+    assert result["stuck_status_after_retry"] == "closed"
 
 
 def test_token_network_failure_allows_same_delivery_retry(
@@ -907,3 +924,480 @@ def test_preview_storage_quota_gate_fails_row_without_spawning(
     assert delivery.status == "failed"
     assert "storage quota" in (delivery.error or "").lower()
     assert preview.status == "failed"
+
+
+def test_close_commits_receipt_before_side_effect_and_gc_retries(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed_preview() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="abc", container_id="container-21",
+                container_name="pr-21-abc", expires_at=datetime.now(UTC),
+                status="deployed",
+            ))
+            await session.commit()
+
+    asyncio.run(seed_preview())
+    state = {"fail": True}
+    seen: list[tuple[str, str, object]] = []
+
+    async def maybe_fail(container_id: str, *, force: bool = False) -> None:
+        async with db_session_factory() as observer:
+            receipt = (await observer.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "close-before-side-effect"
+                )
+            )).scalar_one_or_none()
+            preview = (await observer.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            assert receipt is not None
+            seen.append((receipt.status, preview.status, preview.closed_at))
+        if state["fail"]:
+            raise RuntimeError("provider down")
+
+    monkeypatch.setattr(fake_orchestrator, "remove", maybe_fail)
+    payload, body = _pr_payload("closed", "abc", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "close-before-side-effect"),
+    )
+    assert response.json() == {"status": "failed"}
+    assert seen == [("close_pending", "close_pending", None)]
+
+    async def read_state():
+        async with db_session_factory() as session:
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "close-before-side-effect"
+                )
+            )).scalar_one()
+            return preview.status, preview.closed_at, receipt.status
+
+    assert asyncio.run(read_state()) == ("close_pending", None, "close_pending")
+    state["fail"] = False
+
+    async def sweep_once() -> None:
+        async with db_session_factory() as session:
+            await collect_expired_previews(session, fake_orchestrator, noop_router)
+
+    asyncio.run(sweep_once())
+    final_preview_status, final_closed_at, final_receipt_status = asyncio.run(read_state())
+    assert final_preview_status == "closed"
+    assert final_closed_at is not None
+    assert final_receipt_status == "closed"
+
+
+def test_duplicate_close_receipt_does_nothing(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed_preview() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="abc", container_id="dupe-container",
+                container_name="pr-21-dupe",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    asyncio.run(seed_preview())
+    removed: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed.append(container_id)
+
+    monkeypatch.setattr(fake_orchestrator, "remove", spy_remove)
+    payload, body = _pr_payload("closed", "abc", "feature")
+    headers = _headers(payload, "pull_request", "dupe-close")
+    first = api_client.post("/webhooks/github", content=body, headers=headers)
+    second = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert first.json() == {"status": "received"}
+    assert second.json() == {"status": "duplicate"}
+    assert removed == ["dupe-container"]
+
+    async def read_state():
+        async with db_session_factory() as session:
+            receipts = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "dupe-close"
+                )
+            )).scalars().all()
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            return len(receipts), receipts[0].status, preview.status
+
+    assert asyncio.run(read_state()) == (1, "closed", "closed")
+
+
+def test_close_closes_open_previews_across_projects_with_normalized_repo(
+    api_client, db_session_factory, seeded_user,
+) -> None:
+    project_a, project_b = uuid.uuid4(), uuid.uuid4()
+    _seed_webhook(db_session_factory, project_a, seeded_user.id)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    preview_a = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    preview_b = uuid.UUID("00000000-0000-0000-0000-000000000001")
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            config = await session.get(GitHubWebhookConfig, project_a)
+            assert config is not None
+            config.repo_full_name = "org/other"
+            session.add(PreviewDeploy(
+                id=preview_a, project_id=project_a, repo_full_name="org/repo",
+                pr_number=21, head_sha="a", container_id="container-a",
+                container_name="pr-21-a",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed", created_at=base,
+            ))
+            session.add(PreviewDeploy(
+                id=preview_b, project_id=project_b, repo_full_name="Org/Repo",
+                pr_number=21, head_sha="b", container_id="container-b",
+                container_name="pr-21-b",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed", created_at=base,
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    payload, _ = _pr_payload("closed", "b", "feature")
+    payload["repository"]["full_name"] = "ORG/REPO"
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "cross-project-close"),
+    )
+    assert response.json() == {"status": "received"}
+
+    async def read_state():
+        async with db_session_factory() as session:
+            starts = []
+            for preview_id in (preview_a, preview_b):
+                row = await session.get(PreviewDeploy, preview_id)
+                assert row is not None
+                starts.append((row.status, row.closed_at is not None))
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "cross-project-close"
+                )
+            )).scalar_one()
+            return starts, receipt.project_id, receipt.status
+
+    starts, receipt_project, receipt_status = asyncio.run(read_state())
+    assert starts == [("closed", True), ("closed", True)]
+    assert receipt_project == project_b
+    assert receipt_status == "closed"
+
+
+def test_unresolved_close_without_preview_keeps_null_receipt(
+    api_client, db_session_factory,
+) -> None:
+    _seed_install(db_session_factory)
+    payload, body = _pr_payload("closed", "abc", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "unresolved-null-close"),
+    )
+    assert response.json() == {"status": "ignored"}
+
+    async def receipt_state():
+        async with db_session_factory() as session:
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "unresolved-null-close"
+                )
+            )).scalar_one()
+            return receipt.project_id, receipt.status, receipt.event, receipt.action
+
+    assert asyncio.run(receipt_state()) == (None, "closed", "pull_request", "closed")
+
+
+def test_unresolved_close_with_preview_returns_received(
+    api_client, db_session_factory, seeded_user,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            config = await session.get(GitHubWebhookConfig, project_id)
+            assert config is not None
+            config.repo_full_name = "org/other"
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="abc", container_id="orphan-container",
+                container_name="pr-21-orphan",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    payload, body = _pr_payload("closed", "abc", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "unresolved-preview-close"),
+    )
+    assert response.json() == {"status": "received"}
+
+    async def read_state():
+        async with db_session_factory() as session:
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "unresolved-preview-close"
+                )
+            )).scalar_one()
+            return preview.status, preview.closed_at is not None, receipt.project_id, receipt.status
+
+    assert asyncio.run(read_state()) == ("closed", True, project_id, "closed")
+
+
+def test_not_found_removal_is_success(
+    api_client, db_session_factory, seeded_user, fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="abc", container_id="gone-container",
+                container_name="pr-21-gone", route_host="gone.example.test",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    payload, body = _pr_payload("closed", "abc", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "not-found-close"),
+    )
+    assert response.json() == {"status": "received"}
+
+    async def read_state():
+        async with db_session_factory() as session:
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "not-found-close"
+                )
+            )).scalar_one()
+            return preview.status, preview.closed_at is not None, receipt.status
+
+    assert asyncio.run(read_state()) == ("closed", True, "closed")
+
+
+def test_gc_retries_unexpired_close_pending_preview_and_receipt(
+    db_session_factory, fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="abc", container_id="pending-container",
+                container_name="pr-21-pending",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="close_pending",
+            ))
+            session.add(GitHubWebhookDelivery(
+                delivery_id="gc-close-pending", project_id=project_id,
+                repo_full_name="Org/Repo", event="pull_request", action="closed",
+                pr_number=21, status="close_pending", error="provider down",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(
+                session, fake_orchestrator, noop_router
+            )
+
+    assert asyncio.run(sweep()) == 1
+
+    async def read_state():
+        async with db_session_factory() as session:
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "gc-close-pending"
+                )
+            )).scalar_one()
+            return (
+                preview.status,
+                preview.closed_at is not None,
+                receipt.status,
+                receipt.error,
+            )
+
+    assert asyncio.run(read_state()) == ("closed", True, "closed", None)
+
+
+def test_failed_close_then_reopen_gc_keeps_reopened_preview(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+    _stub_preview_worker(monkeypatch)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="oldsha", container_id="old-container",
+                container_name="pr-21-old", route_host="old.example.test",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    state = {"fail": True}
+    calls: list[str] = []
+
+    async def maybe_remove(container_id: str, *, force: bool = False) -> None:
+        calls.append(container_id)
+        if state["fail"]:
+            raise RuntimeError("provider down")
+
+    monkeypatch.setattr(fake_orchestrator, "remove", maybe_remove)
+    closed, closed_body = _pr_payload("closed", "oldsha", "feature")
+    failed = api_client.post(
+        "/webhooks/github", content=closed_body,
+        headers=_headers(closed, "pull_request", "close-fails-before-reopen"),
+    )
+    assert failed.json() == {"status": "failed"}
+    state["fail"] = False
+    opened, opened_body = _pr_payload("opened", "newsha789", "feature")
+    reopened = api_client.post(
+        "/webhooks/github", content=opened_body,
+        headers=_headers(opened, "pull_request", "reopen-after-closed"),
+    )
+    assert reopened.json() == {"status": "received"}
+    assert len(calls) == 2
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(
+                session, fake_orchestrator, noop_router
+            )
+
+    assert asyncio.run(sweep()) == 0
+    assert len(calls) == 2
+
+    async def read_state():
+        async with db_session_factory() as session:
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            receipt = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "close-fails-before-reopen"
+                )
+            )).scalar_one()
+            return (
+                preview.status,
+                preview.closed_at,
+                preview.head_sha,
+                receipt.status,
+                receipt.error,
+            )
+
+    assert asyncio.run(read_state()) == ("pending", None, "newsha789", "closed", None)
+
+
+def test_preview_worker_failed_teardown_stays_close_pending(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=21, head_sha="abc", expires_at=datetime.now(UTC),
+                status="close_pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+
+    async def failing_remove(container_id: str, *, force: bool = False) -> None:
+        raise RuntimeError("provider down")
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = failing_remove
+    router = AsyncMock()
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="succeeded",
+            result={
+                "container": {"id": "fresh-container", "name": "pr-21-abc-fresh"},
+                "public_url": "https://pr.example.test/",
+            },
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git", git_branch="abc"
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", db_session_factory, body, project_id, [],
+            uuid.uuid4(), orchestrator, router, AsyncMock(), "inst-token-xyz",
+            "pr-", preview_id,
+        )
+    )
+
+    async def read_row() -> PreviewDeploy:
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return row
+
+    row = asyncio.run(read_row())
+    assert row.status == "close_pending"
+    assert row.closed_at is None
+    assert row.container_id == "fresh-container"
+    assert row.container_name == "pr-21-abc-fresh"

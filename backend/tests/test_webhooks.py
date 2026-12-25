@@ -2413,3 +2413,226 @@ def test_webhook_mapping_race_returns_503_without_touching_preview(
     assert delivery_count == 0  # the delivery stays unconsumed for redelivery
     assert preview_status == "deployed"  # the healthy preview is untouched
     assert closed_at is None
+
+
+def test_delivery_receipt_survives_project_delete_and_keeps_global_dedup(
+    db_session_factory,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    from app.db.models import (
+        GitHubWebhookDelivery,
+        Organization,
+        Project,
+    )
+
+    async def run() -> tuple[object, int]:
+        async with db_session_factory() as session:
+            await session.execute(text("PRAGMA foreign_keys=ON"))
+            organization = Organization(name="org-history")
+            session.add(organization)
+            await session.flush()
+            project = Project(organization_id=organization.id, name="solo")
+            session.add(project)
+            await session.flush()
+            receipt = GitHubWebhookDelivery(
+                delivery_id="survives-delete",
+                project_id=project.id,
+                repo_full_name="org/repo",
+                event="pull_request",
+                action="closed",
+                pr_number=21,
+                status="closed",
+            )
+            session.add(receipt)
+            await session.commit()
+            project_id = project.id
+
+        async with db_session_factory() as session:
+            stored_project = await session.get(Project, project_id)
+            assert stored_project is not None
+            await session.delete(stored_project)
+            await session.commit()
+
+        async with db_session_factory() as session:
+            receipt = (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id == "survives-delete"
+                    )
+                )
+            ).scalar_one()
+            deleted_project_id = receipt.project_id
+            duplicate = GitHubWebhookDelivery(
+                delivery_id="survives-delete",
+                project_id=None,
+                repo_full_name="org/repo",
+                event="pull_request",
+                action="closed",
+                pr_number=21,
+                status="closed",
+            )
+            session.add(duplicate)
+            with pytest.raises(IntegrityError):
+                await session.commit()
+            await session.rollback()
+            count = len(
+                (
+                    await session.execute(
+                        select(GitHubWebhookDelivery).where(
+                            GitHubWebhookDelivery.delivery_id == "survives-delete"
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            return deleted_project_id, count
+
+    deleted_project_id, count = asyncio.run(run())
+    assert deleted_project_id is None
+    assert count == 1
+
+
+def test_project_delivery_list_hides_null_project_receipt(
+    api_client: TestClient, db_session_factory, seeded_user
+) -> None:
+    import asyncio
+
+    from app.core.projects.repository import get_personal_project_id
+    from app.db.models import GitHubWebhookDelivery
+
+    async def project_id() -> uuid.UUID:
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            assert user is not None
+            return await get_personal_project_id(session, user)
+
+    project_id_value = asyncio.run(project_id())
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(
+                GitHubWebhookDelivery(
+                    delivery_id="d-project-receipt",
+                    project_id=project_id_value,
+                    repo_full_name="org/repo",
+                    event="push",
+                    status="received",
+                )
+            )
+            session.add(
+                GitHubWebhookDelivery(
+                    delivery_id="d-null-receipt",
+                    project_id=None,
+                    repo_full_name="org/repo",
+                    event="pull_request",
+                    action="closed",
+                    status="closed",
+                )
+            )
+            await session.commit()
+
+    asyncio.run(seed())
+    entries = api_client.get(
+        f"/api/projects/{project_id_value}/github-webhook/deliveries"
+    ).json()
+    assert [entry["delivery_id"] for entry in entries] == ["d-project-receipt"]
+
+
+def test_duplicate_delivery_rollback_leaves_pending_previews_untouched(
+    db_session_factory,
+) -> None:
+    import asyncio
+    from datetime import UTC, datetime
+
+    from app.api.routes.webhooks import _commit_delivery_once
+    from app.db.models import GitHubWebhookDelivery, PreviewDeploy
+
+    project_id = uuid.uuid4()
+
+    async def run() -> tuple[str, object, int]:
+        async with db_session_factory() as session:
+            preview = PreviewDeploy(
+                project_id=project_id,
+                repo_full_name="org/repo",
+                pr_number=31,
+                head_sha="abc",
+                expires_at=datetime.now(UTC),
+                status="deployed",
+            )
+            existing = GitHubWebhookDelivery(
+                delivery_id="dup-race-close",
+                project_id=project_id,
+                repo_full_name="org/repo",
+                event="pull_request",
+                action="closed",
+                pr_number=31,
+                status="closed",
+            )
+            session.add_all([preview, existing])
+            await session.commit()
+            preview_id = preview.id
+
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            row.status = "close_pending"
+            row.closed_at = None
+            duplicate = GitHubWebhookDelivery(
+                delivery_id="dup-race-close",
+                project_id=project_id,
+                repo_full_name="org/repo",
+                event="pull_request",
+                action="closed",
+                pr_number=31,
+                status="close_pending",
+            )
+            session.add(duplicate)
+            assert await _commit_delivery_once(session, duplicate) is False
+
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            receipts = (
+                await session.execute(
+                    select(GitHubWebhookDelivery).where(
+                        GitHubWebhookDelivery.delivery_id == "dup-race-close"
+                    )
+                )
+            ).scalars().all()
+            return row.status, row.closed_at, len(receipts)
+
+    assert asyncio.run(run()) == ("deployed", None, 1)
+
+
+def test_commit_delivery_propagates_unrelated_integrity_error(
+    db_session_factory,
+) -> None:
+    import asyncio
+
+    from sqlalchemy import text
+    from sqlalchemy.exc import IntegrityError
+
+    from app.api.routes.webhooks import _commit_delivery_once
+    from app.db.models import GitHubWebhookDelivery
+
+    async def run() -> None:
+        async with db_session_factory() as session:
+            await session.execute(text("PRAGMA foreign_keys=ON"))
+            broken = GitHubWebhookDelivery(
+                delivery_id="fk-broken-delivery",
+                project_id=uuid.uuid4(),
+                repo_full_name="org/repo",
+                event="pull_request",
+                action="closed",
+                status="close_pending",
+            )
+            session.add(broken)
+            with pytest.raises(IntegrityError):
+                await _commit_delivery_once(session, broken)
+
+    asyncio.run(run())

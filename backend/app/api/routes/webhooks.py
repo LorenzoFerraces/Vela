@@ -80,6 +80,26 @@ router = APIRouter()
 logger = logging.getLogger(__name__)
 
 
+async def _commit_delivery_once(
+    session: AsyncSession, delivery: GitHubWebhookDelivery
+) -> bool:
+    """Commit a delivery receipt, treating only a delivery-id race as duplicate."""
+    delivery_id = delivery.delivery_id
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        existing = (await session.execute(
+            select(GitHubWebhookDelivery.id).where(
+                GitHubWebhookDelivery.delivery_id == delivery_id
+            )
+        )).scalar_one_or_none()
+        if existing is None:
+            raise
+        return False
+    return True
+
+
 @router.post("/webhooks/github", response_model=None)
 async def github_webhook(
     request: Request,
@@ -116,15 +136,12 @@ async def github_webhook(
         )
 
     body = json.loads(payload)
+    if event == "pull_request" and body.get("action") == "closed":
+        return await _handle_closed_pull_request(
+            session, install, body, delivery_id, orchestrator, traffic_router
+        )
     resolved = await resolve_webhook_config(session, install, body)
     if resolved is None:
-        # The delivery is HMAC-verified and repo full names are globally
-        # unique, so a genuine PR close still tears down its preview even
-        # when the project no longer resolves (e.g. after a relink).
-        if event == "pull_request" and body.get("action") == "closed":
-            await _teardown_unresolved_closed_pr(
-                session, body, orchestrator, traffic_router
-            )
         return {"status": "ignored"}
     config = resolved.config
     project_id = config.project_id
@@ -197,9 +214,7 @@ async def github_webhook(
     session.add(delivery)
     # The unique delivery_id constraint backstops the check above: a racing
     # duplicate loses the insert, so report it as a duplicate instead of 500.
-    try:
-        await session.commit()
-    except IntegrityError:
+    if not await _commit_delivery_once(session, delivery):
         return {"status": "duplicate"}
 
     if preview_action:
@@ -210,17 +225,116 @@ async def github_webhook(
             repo_full_name, pr_number, pull_request, delivery, token,
         ):
             return {"status": "failed"}
-    elif event == "pull_request" and config.preview_enabled and pr_number is not None and action == "closed":
-        await _teardown_preview_row(
-            session, project_id, repo_full_name, pr_number,
-            orchestrator, traffic_router,
-        )
     elif push_action and not await _enqueue_push_deploy(
         session, background_tasks, registry, session_factory,
         orchestrator, traffic_router, image_builder, config, project_id,
         repo_full_name, body, delivery, token,
     ):
         return {"status": "failed"}
+    return {"status": "received"}
+
+
+async def _handle_closed_pull_request(
+    session: AsyncSession,
+    install: GitHubAppInstall,
+    body: dict,
+    delivery_id: str,
+    orchestrator: ContainerOrchestrator,
+    traffic_router: TrafficRouter,
+) -> dict[str, str]:
+    """Retain a close receipt and tear down matching previews across projects."""
+    existing = (await session.execute(
+        select(GitHubWebhookDelivery.id).where(
+            GitHubWebhookDelivery.delivery_id == delivery_id
+        )
+    )).scalar_one_or_none()
+    if existing is not None:
+        return {"status": "duplicate"}
+
+    resolved = await resolve_webhook_config(session, install, body)
+    repository = body.get("repository")
+    raw_repo = repository.get("full_name") if isinstance(repository, dict) else None
+    repo_full_name = (
+        normalize_repo_full_name(raw_repo) if isinstance(raw_repo, str) else ""
+    )
+    pull_request = body.get("pull_request") or {}
+    pr_number = (
+        pull_request.get("number")
+        if isinstance(pull_request.get("number"), int)
+        else None
+    )
+    matched: list[PreviewDeploy] = []
+    if repo_full_name and pr_number is not None:
+        matched = list((await session.execute(
+            select(PreviewDeploy)
+            .where(
+                normalized_repo_expression(PreviewDeploy.repo_full_name)
+                == repo_full_name,
+                PreviewDeploy.pr_number == pr_number,
+                PreviewDeploy.closed_at.is_(None),
+            )
+            .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
+            .with_for_update()
+        )).scalars().all())
+
+    for row in matched:
+        row.status = "close_pending"
+        row.closed_at = None
+    resolved_project_id = (
+        resolved.config.project_id if resolved is not None else None
+    )
+    receipt_project_id = (
+        matched[0].project_id if matched else resolved_project_id
+    )
+    head = pull_request.get("head") or {}
+    delivery = GitHubWebhookDelivery(
+        delivery_id=delivery_id,
+        project_id=receipt_project_id,
+        repo_full_name=repo_full_name or None,
+        event="pull_request",
+        action="closed",
+        branch=None,
+        pr_number=pr_number,
+        is_fork=bool(((head.get("repo") or {}).get("fork", False))),
+        status="close_pending",
+    )
+    session.add(delivery)
+    if not await _commit_delivery_once(session, delivery):
+        return {"status": "duplicate"}
+
+    pending_rows: list[PreviewDeploy] = []
+    if matched:
+        # Re-lock after the receipt commit: a reopen may have reset a row while
+        # the close was between its commit and its side effects.
+        pending_rows = list((await session.execute(
+            select(PreviewDeploy)
+            .where(
+                PreviewDeploy.id.in_([row.id for row in matched]),
+                PreviewDeploy.status == "close_pending",
+                PreviewDeploy.closed_at.is_(None),
+            )
+            .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalars().all())
+    cleanup_ok = True
+    errors: list[str] = []
+    for row in pending_rows:
+        if not await teardown_preview(
+            session, row, orchestrator, traffic_router, status="closed"
+        ):
+            cleanup_ok = False
+            errors.append(f"Preview {row.id} cleanup pending")
+    if not cleanup_ok:
+        delivery.status = "close_pending"
+        delivery.error = "; ".join(errors)
+        await session.commit()
+        return {"status": "failed"}
+    delivery.status = "closed"
+    delivery.error = None
+    await session.commit()
+    if not matched and resolved_project_id is None:
+        return {"status": "ignored"}
     return {"status": "received"}
 
 
@@ -283,12 +397,14 @@ async def _enqueue_preview(
     expires_at = now + timedelta(seconds=config.preview_ttl_seconds)
     row = (
         await session.execute(
-            select(PreviewDeploy).where(
+            select(PreviewDeploy)
+            .where(
                 PreviewDeploy.project_id == project_id,
                 normalized_repo_expression(PreviewDeploy.repo_full_name)
                 == repo_full_name,
                 PreviewDeploy.pr_number == pr_number,
             )
+            .with_for_update()
         )
     ).scalar_one_or_none()
     if row is None:
@@ -299,7 +415,11 @@ async def _enqueue_preview(
         )
         session.add(row)
     else:
-        await teardown_preview(session, row, orchestrator, traffic_router)
+        if not await teardown_preview(session, row, orchestrator, traffic_router):
+            delivery.status = "failed"
+            delivery.error = "Preview cleanup is still pending"
+            await session.commit()
+            return False
         row.repo_full_name = repo_full_name
         row.head_sha = head_sha
         row.expires_at = expires_at
@@ -399,17 +519,25 @@ async def _run_preview_worker(
             container = result.get("container") or {}
             row.container_id = container.get("id")
             row.container_name = container.get("name")
-            if row.closed_at is not None:
-                # Closed mid-build (TTL/PR close): tear down what just landed,
-                # keep the row terminal so GC never sees it again.
+            if row.closed_at is not None or row.status == "close_pending":
+                # Closed mid-build (TTL/PR close): tear down what just landed.
+                # Failed removal stays close_pending with no closed_at for GC.
+                terminal_status = (
+                    row.status
+                    if row.closed_at is not None and row.status in {"closed", "expired"}
+                    else "closed"
+                )
                 closed_at = row.closed_at
-                await teardown_preview(session, row, orchestrator, traffic_router)
-                row.closed_at = closed_at
+                if await teardown_preview(
+                    session, row, orchestrator, traffic_router,
+                    status=terminal_status,
+                ) and closed_at is not None:
+                    row.closed_at = closed_at
                 await session.commit()
                 return
             row.public_url = result.get("public_url")
             row.status = "deployed"
-        elif row.closed_at is None:
+        elif row.closed_at is None and row.status != "close_pending":
             row.status = "failed"
         await session.commit()
 
@@ -517,68 +645,6 @@ async def _run_push_deploy_worker(
             delivery.status = "failed"
             if job is not None and job.error:
                 delivery.error = str(job.error)
-        await session.commit()
-
-
-async def _teardown_preview_row(
-    session: AsyncSession,
-    project_id: uuid.UUID,
-    repo_full_name: str,
-    pr_number: int,
-    orchestrator: ContainerOrchestrator,
-    traffic_router: TrafficRouter,
-) -> None:
-    repo_full_name = normalize_repo_full_name(repo_full_name)
-    row = (
-        await session.execute(
-            select(PreviewDeploy).where(
-                PreviewDeploy.project_id == project_id,
-                normalized_repo_expression(PreviewDeploy.repo_full_name)
-                == repo_full_name,
-                PreviewDeploy.pr_number == pr_number,
-            )
-        )
-    ).scalar_one_or_none()
-    if row is None:
-        return
-    await teardown_preview(session, row, orchestrator, traffic_router)
-    await session.commit()
-
-
-async def _teardown_unresolved_closed_pr(
-    session: AsyncSession,
-    body: dict,
-    orchestrator: ContainerOrchestrator,
-    traffic_router: TrafficRouter,
-) -> None:
-    """Close open previews for a PR close whose project no longer resolves.
-
-    Runs only on the ignored path: the delivery is HMAC-verified and repo full
-    names are globally unique on GitHub, so a genuine close is the correct
-    teardown trigger regardless of the project's current link state.
-    """
-    repository = body.get("repository")
-    repo_full_name = repository.get("full_name") if isinstance(repository, dict) else None
-    pull_request = body.get("pull_request") or {}
-    pr_number = pull_request.get("number") if isinstance(pull_request.get("number"), int) else None
-    if not isinstance(repo_full_name, str) or repo_full_name == "":
-        return
-    repo_full_name = normalize_repo_full_name(repo_full_name)
-    if pr_number is None:
-        return
-    rows = (
-        await session.execute(
-            select(PreviewDeploy).where(
-                normalized_repo_expression(PreviewDeploy.repo_full_name)
-                == repo_full_name,
-                PreviewDeploy.pr_number == pr_number,
-                PreviewDeploy.closed_at.is_(None),
-            )
-        )
-    ).scalars().all()
-    for row in rows:
-        await teardown_preview(session, row, orchestrator, traffic_router)
-    if rows:
         await session.commit()
 
 

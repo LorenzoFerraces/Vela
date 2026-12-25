@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import logging
 import uuid
-from contextlib import suppress
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -15,9 +14,13 @@ from app.core.exceptions import (
     PreviewSecretForbiddenError,
     RouteNotFoundError,
 )
+from app.core.github_webhooks import (
+    normalize_repo_full_name,
+    normalized_repo_expression,
+)
 from app.core.models import DeployConfig
 from app.core.secret_store import parse_secret_reference
-from app.db.models import PreviewDeploy
+from app.db.models import GitHubWebhookDelivery, PreviewDeploy
 
 PREVIEW_CPU_LIMIT_CORES = 0.5
 PREVIEW_MEMORY_LIMIT_MB = 512
@@ -43,52 +46,90 @@ def preview_deploy_config(
     )
 
 
-async def collect_expired_previews(
-    session: AsyncSession, orchestrator, traffic_router,
-) -> int:
-    now = datetime.now(UTC)
-    rows = (await session.execute(
-        select(PreviewDeploy).where(PreviewDeploy.expires_at <= now, PreviewDeploy.closed_at.is_(None))
-    )).scalars().all()
-    for row in rows:
-        # A missing container/route is already clean; a real removal failure
-        # leaves the row open so the next sweep retries it. One bad row must
-        # not wedge the rest of the sweep.
-        cleanup_ok = True
-        if row.container_id:
-            try:
-                await orchestrator.remove(row.container_id, force=True)
-            except ContainerNotFoundError:
-                pass
-            except Exception:
-                logger.exception("Preview GC could not remove container %s", row.container_id)
-                cleanup_ok = False
-        if row.container_name or row.route_host:
-            try:
-                await traffic_router.remove_route(row.container_name or row.route_host)
-            except RouteNotFoundError:
-                pass
-            except Exception:
-                logger.exception("Preview GC could not remove route for preview %s", row.id)
-                cleanup_ok = False
-        if not cleanup_ok:
-            continue
-        row.status = "expired"
-        row.closed_at = now
-    await session.commit()
-    return len(rows)
+async def remove_preview_resources(
+    row: PreviewDeploy, orchestrator, traffic_router,
+) -> bool:
+    """Remove the container then route for a preview; missing resources are clean."""
+    cleanup_ok = True
+    if row.container_id:
+        try:
+            await orchestrator.remove(row.container_id, force=True)
+        except ContainerNotFoundError:
+            pass
+        except Exception:
+            logger.exception("Could not remove preview container %s", row.container_id)
+            cleanup_ok = False
+    if row.container_name or row.route_host:
+        try:
+            await traffic_router.remove_route(row.container_name or row.route_host)
+        except RouteNotFoundError:
+            pass
+        except Exception:
+            logger.exception("Could not remove route for preview %s", row.id)
+            cleanup_ok = False
+    return cleanup_ok
 
 
 async def teardown_preview(
     session: AsyncSession, row: PreviewDeploy, orchestrator, traffic_router,
     *, status: str = "closed",
-) -> None:
-    """Best-effort container/route removal for a closed or revoked preview."""
-    if row.container_id:
-        with suppress(Exception):
-            await orchestrator.remove(row.container_id, force=True)
-    if row.container_name or row.route_host:
-        with suppress(Exception):
-            await traffic_router.remove_route(row.container_name or row.route_host)
-    row.status = status
-    row.closed_at = datetime.now(UTC)
+) -> bool:
+    """Remove preview resources and mark the row terminal only on success."""
+    if await remove_preview_resources(row, orchestrator, traffic_router):
+        row.status = status
+        row.closed_at = datetime.now(UTC)
+        return True
+    row.status = "close_pending"
+    row.closed_at = None
+    return False
+
+
+async def collect_expired_previews(
+    session: AsyncSession, orchestrator, traffic_router,
+) -> int:
+    now = datetime.now(UTC)
+    rows = (await session.execute(
+        select(PreviewDeploy).where(
+            PreviewDeploy.closed_at.is_(None),
+            or_(
+                PreviewDeploy.expires_at <= now,
+                PreviewDeploy.status == "close_pending",
+            ),
+        )
+    )).scalars().all()
+    for row in rows:
+        terminal_status = "closed" if row.status == "close_pending" else "expired"
+        await teardown_preview(
+            session, row, orchestrator, traffic_router, status=terminal_status
+        )
+
+    pending_receipts = (await session.execute(
+        select(GitHubWebhookDelivery).where(
+            GitHubWebhookDelivery.event == "pull_request",
+            GitHubWebhookDelivery.action == "closed",
+            GitHubWebhookDelivery.status == "close_pending",
+        )
+    )).scalars().all()
+    for receipt in pending_receipts:
+        repo_full_name = normalize_repo_full_name(receipt.repo_full_name or "")
+        remaining = None
+        if repo_full_name and receipt.pr_number is not None:
+            # Only still-pending rows belong to this close; a reopened preview
+            # has a fresh status and must not be closed by an older receipt.
+            remaining = (await session.execute(
+                select(PreviewDeploy.id)
+                .where(
+                    normalized_repo_expression(PreviewDeploy.repo_full_name)
+                    == repo_full_name,
+                    PreviewDeploy.pr_number == receipt.pr_number,
+                    PreviewDeploy.status == "close_pending",
+                )
+                .limit(1)
+            )).scalar_one_or_none()
+        if remaining is None:
+            receipt.status = "closed"
+            receipt.error = None
+        else:
+            receipt.error = "Preview cleanup is still pending"
+    await session.commit()
+    return len(rows)
