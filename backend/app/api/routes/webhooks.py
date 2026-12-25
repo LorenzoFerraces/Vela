@@ -6,8 +6,7 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
-from typing import Annotated, cast
+from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -61,6 +60,7 @@ from app.core.github_webhooks import (
 )
 from app.core.models import DeployConfig
 from app.core.previews import (
+    PreviewResourceRef,
     preview_deploy_config,
     remove_preview_resources,
     teardown_preview,
@@ -398,6 +398,7 @@ async def _enqueue_preview(
         env_vars={},
         ttl_seconds=config.preview_ttl_seconds,
     )
+    expected_name = preview_config.name or f"pr-{pr_number}"
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=config.preview_ttl_seconds)
     row = (
@@ -415,8 +416,8 @@ async def _enqueue_preview(
     if row is None:
         row = PreviewDeploy(
             project_id=project_id, repo_full_name=repo_full_name,
-            pr_number=pr_number, head_sha=head_sha, expires_at=expires_at,
-            status="pending",
+            pr_number=pr_number, head_sha=head_sha, container_name=expected_name,
+            expires_at=expires_at, status="pending",
         )
         session.add(row)
     else:
@@ -431,7 +432,7 @@ async def _enqueue_preview(
         row.status = "pending"
         row.closed_at = None
         row.container_id = None
-        row.container_name = None
+        row.container_name = expected_name
         row.route_host = None
         row.public_url = None
 
@@ -525,22 +526,37 @@ async def _run_preview_worker(
         if row is None:
             return
         expected_head_sha = str(body.git_branch or "")
+        expected_name = str(body.container_name or "")
+        owns_row = (
+            (not expected_head_sha or row.head_sha == expected_head_sha)
+            and (not expected_name or row.container_name == expected_name)
+        )
         if job is not None and job.status == "succeeded":
             result = job.result or {}
             container = result.get("container") or {}
             container_id = container.get("id")
             container_name = container.get("name")
-            if expected_head_sha and row.head_sha != expected_head_sha:
+            if not owns_row:
                 # A newer build owns this row; remove only this build's
                 # landed resources and leave the new build untouched.
-                await session.commit()
-                landed = cast(PreviewDeploy, SimpleNamespace(
+                landed = PreviewResourceRef(
                     id=preview_id,
                     container_id=container_id,
                     container_name=container_name,
                     route_host=None,
-                ))
-                await remove_preview_resources(landed, orchestrator, traffic_router)
+                )
+                cleanup_ok = await remove_preview_resources(
+                    landed, orchestrator, traffic_router
+                )
+                if not cleanup_ok and (container_id or container_name):
+                    queue = list(row.cleanup_queue or [])
+                    queue.append({
+                        "container_id": container_id,
+                        "container_name": container_name,
+                        "route_host": None,
+                    })
+                    row.cleanup_queue = queue
+                await session.commit()
                 return
             row.container_id = container_id
             row.container_name = container_name
@@ -562,9 +578,8 @@ async def _run_preview_worker(
                 return
             row.public_url = result.get("public_url")
             row.status = "deployed"
-        elif row.closed_at is None and row.status != "close_pending":
-            if not expected_head_sha or row.head_sha == expected_head_sha:
-                row.status = "failed"
+        elif owns_row and row.closed_at is None and row.status != "close_pending":
+            row.status = "failed"
         await session.commit()
 
 

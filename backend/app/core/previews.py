@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import (
@@ -28,6 +29,14 @@ PREVIEW_MEMORY_LIMIT_MB = 512
 logger = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class PreviewResourceRef:
+    id: uuid.UUID | None
+    container_id: str | None = None
+    container_name: str | None = None
+    route_host: str | None = None
+
+
 def preview_deploy_config(
     *, project_id: uuid.UUID, repo_full_name: str, pr_number: int, head_sha: str,
     image: str, env_vars: dict[str, str], ttl_seconds: int,
@@ -35,9 +44,10 @@ def preview_deploy_config(
     for key, value in env_vars.items():
         if parse_secret_reference(value) is not None:
             raise PreviewSecretForbiddenError(f"Secret reference in env key {key!r} is not allowed for previews")
+    build_id = uuid.uuid4().hex[:8]
     return DeployConfig(
         image=image,
-        name=f"pr-{pr_number}-{head_sha[:8]}-{project_id.hex[:8]}",
+        name=f"pr-{pr_number}-{head_sha[:8]}-{project_id.hex[:8]}-{build_id}",
         env_vars={"PREVIEW": "true", "PREVIEW_PR": str(pr_number), **env_vars},
         cpu_limit=PREVIEW_CPU_LIMIT_CORES,
         memory_limit=PREVIEW_MEMORY_LIMIT_MB,
@@ -47,7 +57,7 @@ def preview_deploy_config(
 
 
 async def remove_preview_resources(
-    row: PreviewDeploy, orchestrator, traffic_router,
+    row: PreviewDeploy | PreviewResourceRef, orchestrator, traffic_router,
 ) -> bool:
     """Remove the container then route for a preview; missing resources are clean."""
     cleanup_ok = True
@@ -91,11 +101,16 @@ async def collect_expired_previews(
     rows = (await session.execute(
         select(PreviewDeploy)
         .where(
-            PreviewDeploy.closed_at.is_(None),
             or_(
-                PreviewDeploy.expires_at <= now,
-                PreviewDeploy.status == "close_pending",
-            ),
+                and_(
+                    PreviewDeploy.closed_at.is_(None),
+                    or_(
+                        PreviewDeploy.expires_at <= now,
+                        PreviewDeploy.status == "close_pending",
+                    ),
+                ),
+                PreviewDeploy.cleanup_queue.is_not(None),
+            )
         )
         .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
         .with_for_update(skip_locked=True)
@@ -103,8 +118,24 @@ async def collect_expired_previews(
     )).scalars().all()
     processed = 0
     for row in rows:
-        cleanup_ok = await remove_preview_resources(row, orchestrator, traffic_router)
-        still_candidate = (await session.execute(
+        row_processed = False
+        queued = list(row.cleanup_queue or [])
+        if queued:
+            row_processed = True
+            remaining_queue: list[dict[str, str | None]] = []
+            for entry in queued:
+                ref = PreviewResourceRef(
+                    id=row.id,
+                    container_id=entry.get("container_id"),
+                    container_name=entry.get("container_name"),
+                    route_host=entry.get("route_host"),
+                )
+                if not await remove_preview_resources(
+                    ref, orchestrator, traffic_router
+                ):
+                    remaining_queue.append(entry)
+            row.cleanup_queue = remaining_queue or None
+        candidate = (await session.execute(
             select(PreviewDeploy)
             .where(
                 PreviewDeploy.id == row.id,
@@ -117,15 +148,31 @@ async def collect_expired_previews(
             .with_for_update()
             .execution_options(populate_existing=True)
         )).scalar_one_or_none()
-        if still_candidate is None:
-            continue
-        if cleanup_ok:
-            row.status = "closed" if row.status == "close_pending" else "expired"
-            row.closed_at = datetime.now(UTC)
-        else:
-            row.status = "close_pending"
-            row.closed_at = None
-        processed += 1
+        if candidate is not None:
+            cleanup_ok = await remove_preview_resources(row, orchestrator, traffic_router)
+            still_candidate = (await session.execute(
+                select(PreviewDeploy)
+                .where(
+                    PreviewDeploy.id == row.id,
+                    PreviewDeploy.closed_at.is_(None),
+                    or_(
+                        PreviewDeploy.expires_at <= now,
+                        PreviewDeploy.status == "close_pending",
+                    ),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )).scalar_one_or_none()
+            if still_candidate is not None:
+                if cleanup_ok:
+                    row.status = "closed" if row.status == "close_pending" else "expired"
+                    row.closed_at = datetime.now(UTC)
+                else:
+                    row.status = "close_pending"
+                    row.closed_at = None
+                row_processed = True
+        if row_processed:
+            processed += 1
 
     pending_receipts = (await session.execute(
         select(GitHubWebhookDelivery)

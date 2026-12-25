@@ -136,7 +136,14 @@ def test_preview_config_is_capped_and_namespaced() -> None:
         env_vars={"PUBLIC_URL": "https://example.test"}, ttl_seconds=600,
     )
     assert config.name is not None
-    assert config.name == f"pr-7-abc123-{project_id.hex[:8]}"
+    assert config.name.startswith(f"pr-7-abc123-{project_id.hex[:8]}-")
+    same = preview_deploy_config(
+        project_id=project_id, repo_full_name="org/repo", pr_number=7,
+        head_sha="abc123", image="nginx:latest",
+        env_vars={"PUBLIC_URL": "https://example.test"}, ttl_seconds=600,
+    )
+    assert same.name is not None
+    assert same.name != config.name
     other = preview_deploy_config(
         project_id=uuid.uuid4(), repo_full_name="org/repo", pr_number=7,
         head_sha="abc123", image="nginx:latest", env_vars={}, ttl_seconds=600,
@@ -259,7 +266,10 @@ def test_webhook_deploys_pr_head_with_installation_token(
     assert run_body.source_kind == "git"
     assert run_body.git_url == "https://github.com/org/repo.git"
     assert run_body.git_branch == "deadbeefcafe"  # pinned to the event's head SHA
-    assert run_body.container_name == f"pr-21-deadbeef-{project_id.hex[:8]}"
+    assert run_body.container_name is not None
+    assert run_body.container_name.startswith(
+        f"pr-21-deadbeef-{project_id.hex[:8]}-"
+    )
     assert run_body.env_vars["PREVIEW"] == "true"
     assert run_body.cpu_limit == 0.5
     assert run_body.memory_limit == 512
@@ -440,7 +450,10 @@ def test_synchronize_previews_teardown_then_redeploy(
     assert row.status == "pending"
     assert row.closed_at is None
     assert row.container_id is None
-    assert row.container_name is None
+    assert row.container_name is not None
+    assert row.container_name.startswith(
+        f"pr-21-newsha45-{project_id.hex[:8]}-"
+    )
     assert row.route_host is None
     assert row.public_url is None
 
@@ -545,7 +558,10 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
     preview = asyncio.run(get_preview())
     assert preview.status == "deployed"
     assert preview.container_id is not None
-    assert preview.container_name == f"pr-21-deadbeef-{project_id.hex[:8]}"
+    assert preview.container_name is not None
+    assert preview.container_name.startswith(
+        f"pr-21-deadbeef-{project_id.hex[:8]}-"
+    )
     assert preview.route_host is None  # mirror never persisted it — the regression
     route_ids = [route.route_id for route in asyncio.run(noop_router.list_routes())]
     assert preview.container_name in route_ids
@@ -1632,4 +1648,240 @@ def test_preview_worker_leaves_newer_build_on_same_row_untouched(
     assert removed_routes == ["pr-63-oldsha-fresh"]
     assert asyncio.run(read_row()) == (
         "pending", "newsha", None, None, None, None
+    )
+
+
+def test_preview_worker_same_sha_reopen_old_success_does_not_overwrite(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+    old_name = f"pr-64-abc-{project_id.hex[:8]}-oldbuild"
+    new_name = f"pr-64-abc-{project_id.hex[:8]}-newbuild"
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=64, head_sha="abc", container_name=new_name,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    removed: list[str] = []
+    removed_routes: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed.append(container_id)
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = spy_remove
+    router = AsyncMock()
+    router.remove_route = spy_remove_route
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="succeeded",
+            result={
+                "container": {"id": "old-container", "name": "old-route"},
+                "public_url": "https://old.example.test/",
+            },
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git",
+        git_branch="abc", container_name=old_name,
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", db_session_factory, body, project_id, [],
+            uuid.uuid4(), orchestrator, router, AsyncMock(), "inst-token-xyz",
+            "pr-", preview_id,
+        )
+    )
+
+    assert removed == ["old-container"]
+    assert removed_routes == ["old-route"]
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return (
+                row.status, row.head_sha, row.container_name,
+                row.container_id, row.public_url, row.closed_at,
+            )
+
+    assert asyncio.run(read_row()) == (
+        "pending", "abc", new_name, None, None, None
+    )
+
+
+def test_preview_worker_same_sha_reopen_old_failure_does_not_fail_new_build(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+    old_name = f"pr-65-abc-{project_id.hex[:8]}-oldbuild"
+    new_name = f"pr-65-abc-{project_id.hex[:8]}-newbuild"
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=65, head_sha="abc", container_name=new_name,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="failed", result=None, error="old build failed",
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git",
+        git_branch="abc", container_name=old_name,
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", db_session_factory, body, project_id, [],
+            uuid.uuid4(), AsyncMock(), AsyncMock(), AsyncMock(),
+            "inst-token-xyz", "pr-", preview_id,
+        )
+    )
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return row.status, row.head_sha, row.container_name, row.closed_at
+
+    assert asyncio.run(read_row()) == ("pending", "abc", new_name, None)
+
+
+def test_stale_build_cleanup_failure_persists_and_gc_preserves_new_preview(
+    db_session_factory, monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from app.api.routes import webhooks
+    from app.api.schemas import RunFromSourceRequest
+    from app.core.deploy.jobs import DeployJobRegistry
+
+    async def noop_source_worker(*args, **kwargs) -> None:
+        return None
+
+    monkeypatch.setattr(webhooks, "_run_container_deploy_worker", noop_source_worker)
+    project_id = uuid.uuid4()
+    preview_id = uuid.uuid4()
+    old_name = f"pr-66-abc-{project_id.hex[:8]}-oldbuild"
+    new_name = f"pr-66-abc-{project_id.hex[:8]}-newbuild"
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                id=preview_id, project_id=project_id, repo_full_name="org/repo",
+                pr_number=66, head_sha="abc", container_name=new_name,
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="pending",
+            ))
+            await session.commit()
+
+    asyncio.run(seed())
+    state = {"fail": True}
+    removed: list[str] = []
+    removed_routes: list[str] = []
+
+    async def maybe_remove(container_id: str, *, force: bool = False) -> None:
+        removed.append(container_id)
+        if state["fail"]:
+            raise RuntimeError("provider down")
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    orchestrator = AsyncMock()
+    orchestrator.remove = maybe_remove
+    router = AsyncMock()
+    router.remove_route = spy_remove_route
+    registry = cast(DeployJobRegistry, SimpleNamespace(
+        get=AsyncMock(return_value=SimpleNamespace(
+            status="succeeded",
+            result={
+                "container": {"id": "old-container", "name": "old-route"},
+                "public_url": "https://old.example.test/",
+            },
+        ))
+    ))
+    body = RunFromSourceRequest(
+        source_kind="git", git_url="https://github.com/org/repo.git",
+        git_branch="abc", container_name=old_name,
+    )
+    asyncio.run(
+        webhooks._run_preview_worker(
+            registry, "job", db_session_factory, body, project_id, [],
+            uuid.uuid4(), orchestrator, router, AsyncMock(), "inst-token-xyz",
+            "pr-", preview_id,
+        )
+    )
+    assert removed == ["old-container"]
+    assert removed_routes == ["old-route"]
+
+    async def read_row():
+        async with db_session_factory() as session:
+            row = await session.get(PreviewDeploy, preview_id)
+            assert row is not None
+            return (
+                row.status, row.head_sha, row.container_name,
+                row.container_id, row.public_url, row.closed_at,
+                row.cleanup_queue,
+            )
+
+    assert asyncio.run(read_row()) == (
+        "pending", "abc", new_name, None, None, None,
+        [{
+            "container_id": "old-container",
+            "container_name": "old-route",
+            "route_host": None,
+        }],
+    )
+
+    state["fail"] = False
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(session, orchestrator, router)
+
+    assert asyncio.run(sweep()) == 1
+    assert removed == ["old-container", "old-container"]
+    assert removed_routes == ["old-route", "old-route"]
+    assert asyncio.run(read_row()) == (
+        "pending", "abc", new_name, None, None, None, None
     )
