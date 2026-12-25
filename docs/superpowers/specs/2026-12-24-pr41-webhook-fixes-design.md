@@ -1,17 +1,33 @@
 # PR #41 Webhook and Preview Fixes
 
+Status: approved, revised 2026-12-24.
+
 ## Proxy
-Add an exact `location = /webhooks/github` POST-only proxy in `frontend/nginx.conf` to the Compose `api` service, preserving method, path, headers, and body. Extend `infra-smoke` to POST unsigned and assert HTTP 503 `{"detail":"GitHub App is not configured"}`, proving nginx reaches FastAPI rather than the SPA or 405.
+Add an exact `location = /webhooks/github` in `frontend/nginx.conf`, rejecting non-POST requests with 405 and proxying POSTs to `http://api:8000` without a URI rewrite so the method, path, headers, and body reach FastAPI intact. Existing `/api/` proxying is unchanged. Extend `infra-smoke` to POST an unsigned delivery through nginx and assert HTTP 503 `{"detail":"GitHub App is not configured"}`; also assert a GET is rejected rather than served by the SPA.
 
 ## Routing and claims
-Normalize repository names with `strip().lower()` on writes and comparisons. Use case-insensitive queries so existing mixed-case configs, conflicts, and previews still match without migrating data. Staged configs (enabled, unlinked) remain saveable but are excluded from all routing, including legacy payloads, until linked.
+Normalize repository names with `strip().lower()` on writes and compare existing stored values case-insensitively (`lower(trim(column))`) so mixed-case configs, conflicts, and previews match without migrating data. Staged configs (enabled but unlinked) remain saveable but are excluded from all routing, including legacy payloads that omit an installation object; a legacy match must have a linked installation mapping for the current App.
 
-Require every enabled linked claim to verify installation access and, for non-admins, the claimer's linked GitHub identity access. Preserve only the admin exemption from the claimer identity check; admins still require installation verification. Definitive GitHub 4xx access/credential rejections (except 429), missing claimer identity, and invalid token-mint requests reject. Transient failures (429, 5xx, network errors, timeouts) return 503 and preserve prior config/mapping state. Always mint installation tokens fresh; delete the token cache.
+Require every enabled linked claim, whether saved through the config or installation-link endpoint, to verify installation access using a freshly minted installation token and, for non-admins, the claimer's linked GitHub identity access. Preserve only the admin exemption from the claimer identity/access check; admins still require installation verification.
+
+Classify GitHub verification results as follows:
+- Allow only HTTP 200 for repository access.
+- Reject with 403 and preserve prior config/mapping state on definitive access or credential failures: non-rate-limit 403, 401, 404, other 4xx, invalid 4xx token-mint requests, and a missing claimer identity.
+- Treat transient failures as 503 with prior state preserved: 429, 403 rate-limit responses signaled by `Retry-After`, `X-RateLimit-Remaining: 0`, or a rate-limit/abuse-detection message, 5xx responses, network errors, and timeouts. An unreachable or unmintable token must not silently skip verification.
+
+Always mint installation tokens fresh: remove the process-local token cache and `force_refresh` parameter so every mint performs the GitHub exchange.
 
 ## Signed PR close cleanup
-For signed `pull_request.closed` deliveries, dedup delivery ID before side effects using the existing unique `GitHubWebhookDelivery` table, without migration. Store the receipt under one real project: a matching preview's project when one exists (deterministic first), otherwise the resolved project; never invent a project. If unresolved with no matching preview, return ignored. Query open previews by normalized repo+PR across all projects, including after relinks/reassignments.
+For every signed `pull_request.closed` delivery, after HMAC and target validation:
 
-Commit the receipt before teardown. Report removal failures: the close path marks `closed` and sets `closed_at` only after container and route removal succeed (not-found counts as success). Failure leaves `closed_at` null and status `close_pending`. GC selects pending-close rows regardless of TTL, retries removal, and marks terminal only after success. Duplicate receipts do nothing.
+1. Dedup by `delivery_id` before any side effects; an existing receipt returns `duplicate` and does nothing.
+2. Resolve the project config read-only and query open previews across all projects by normalized repository and PR number, including after relinks or reassignment. Attribute the receipt to one real project deterministically: the first matching preview's project (ordered by `created_at`, `id`), otherwise the resolved project, otherwise `NULL`; never invent a project.
+3. Commit the `GitHubWebhookDelivery` receipt with status `close_pending` before calling the orchestrator or traffic router. This commit is the receipt and pending-cleanup record atomically; a racing duplicate insert returns `duplicate`.
+4. Remove containers and routes for all matching open previews. Removal is idempotent: container-not-found and route-not-found count as success. A preview becomes `closed` with `closed_at` set only after both removals succeed; any failure leaves `closed_at` null, sets status `close_pending`, and records the error. The receipt becomes `closed` only after every matching preview is terminal; otherwise it remains `close_pending` with an error. Return `received` when the close is accepted and cleaned, `failed` (HTTP 200) when cleanup remains pending for GC, and `ignored` only when no project resolved, no preview matched, and the retained receipt is terminal.
+
+Keep receipts independently of projects with a small Alembic migration: make `GitHubWebhookDelivery.project_id` nullable with `ON DELETE SET NULL` while retaining the existing global unique constraint on `delivery_id`. Existing receipts remain attributed to their projects; upgrade does not rewrite rows. Downgrade deletes receipts whose project is `NULL` before restoring `NOT NULL` and `ON DELETE CASCADE`. Consumers keep working: delivery listing filters by project and therefore hides orphaned receipts, the push worker addresses receipts by primary key, and the public response schema is unchanged.
+
+The existing 60-second preview GC loop also selects receipts in `close_pending` and previews in `close_pending` regardless of TTL, retries idempotent removal, and marks them terminal only after success. A receipt whose project was deleted remains and is finalized even when there are no preview rows. Preview rows still cascade with project deletion, so resources belonging to already-deleted preview rows cannot be discovered from a retained receipt; cross-project preview cleanup covers rows that remain.
 
 ## Tests
-Add API and unit tests for staged/unlinked resolution, all claim outcomes with state preservation, fresh mints, case-insensitive routing/conflicts/previews, duplicate and unresolved cross-project closes, receipt project selection, and retryable failed teardown/GC. The Compose smoke asserts the proxied webhook response.
+Add API and unit tests for staged/unlinked resolution, each claim outcome with prior state preservation, always-fresh mints, normalized writes and case-insensitive routing/conflicts/previews, atomic receipt-before-side-effect ordering, duplicate and unresolved/cross-project closes, deterministic receipt attribution, project-deletion `SET NULL` receipt retention and downgrade-safe migration behavior, and retryable failed teardown/GC including not-found idempotency. The Compose smoke asserts the proxied webhook response and POST-only behavior.
