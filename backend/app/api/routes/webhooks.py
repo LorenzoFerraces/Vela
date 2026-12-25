@@ -199,8 +199,8 @@ async def github_webhook(
                     session, project_id, repo_full_name, pr_number, exc,
                     orchestrator, traffic_router,
                 )
-            # No delivery row exists yet: a 5xx lets GitHub auto-redeliver
-            # without a committed delivery deduping the retry away.
+            # No delivery row exists yet: a 5xx allows an explicit GitHub
+            # redelivery without a committed delivery deduping the retry away.
             return JSONResponse(
                 status_code=503,
                 content={"status": "failed", "detail": "GitHub token unavailable"},
@@ -400,20 +400,29 @@ async def _fail_existing_preview(
     pr_number: int | None, error: Exception,
     orchestrator: ContainerOrchestrator, traffic_router: TrafficRouter,
 ) -> None:
-    """Best-effort status update for a preview that already exists on a transient failure."""
+    """Best-effort status update for an active preview on a transient failure."""
     if pr_number is None:
         return
     rows = await _lock_matching_preview_rows(
         session, project_id, repo_full_name, pr_number
     )
-    if not rows:
+    eligible = [
+        row for row in rows
+        if row.closed_at is None and row.status != "close_pending"
+    ]
+    if not eligible:
         return
-    target = _select_preview_target(rows, repo_full_name)
+    target = _select_preview_target(eligible, repo_full_name)
     assert target is not None
     await _teardown_superseded_previews(
-        session, rows, target, orchestrator, traffic_router
+        session, eligible, target, orchestrator, traffic_router
     )
-    target.repo_full_name = normalize_repo_full_name(repo_full_name)
+    normalized = normalize_repo_full_name(repo_full_name)
+    if not any(
+        row.id != target.id and row.repo_full_name == normalized
+        for row in rows
+    ):
+        target.repo_full_name = normalized
     target.status = "failed"
     await session.commit()
 

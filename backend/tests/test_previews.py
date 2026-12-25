@@ -2216,3 +2216,180 @@ def test_token_failure_reconciles_legacy_case_variant_previews(
     assert other_project_preview.status == "deployed"
     assert other_project_preview.closed_at is None
     assert other_project_preview.container_id == "other-project-container"
+
+
+def test_token_failure_preserves_close_pending_target_and_closed_history(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    close_pending_id = uuid.UUID("00000000-0000-0000-0000-000000000401")
+    history_id = uuid.UUID("00000000-0000-0000-0000-000000000402")
+    history_closed_at = base + timedelta(minutes=1)
+
+    async def failing_token(session, project_id, **kwargs) -> str:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("app.api.routes.webhooks.installation_token", failing_token)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            expires = datetime.now(UTC) + timedelta(hours=1)
+            session.add_all([
+                PreviewDeploy(
+                    id=close_pending_id, project_id=project_id,
+                    repo_full_name="org/repo", pr_number=21, head_sha="pendingsha",
+                    container_id="pending-container",
+                    container_name="pr-21-pending", expires_at=expires,
+                    status="close_pending", created_at=base,
+                ),
+                PreviewDeploy(
+                    id=history_id, project_id=project_id,
+                    repo_full_name="ORG/REPO", pr_number=21, head_sha="oldhist",
+                    container_id="history-container",
+                    container_name="pr-21-history", expires_at=expires,
+                    status="closed", closed_at=history_closed_at,
+                    created_at=base - timedelta(minutes=1),
+                ),
+            ])
+            await session.commit()
+
+    asyncio.run(seed())
+    removed_containers: list[str] = []
+    removed_routes: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed_containers.append(container_id)
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    monkeypatch.setattr(fake_orchestrator, "remove", spy_remove)
+    monkeypatch.setattr(noop_router, "remove_route", spy_remove_route)
+    payload, body = _pr_payload("reopened", "newsha123", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "token-fail-close-pending"),
+    )
+    assert response.status_code == 503
+    assert response.json()["status"] == "failed"
+    assert removed_containers == []
+    assert removed_routes == []
+
+    async def read_rows() -> tuple[PreviewDeploy, PreviewDeploy]:
+        async with db_session_factory() as session:
+            pending = await session.get(PreviewDeploy, close_pending_id)
+            history = await session.get(PreviewDeploy, history_id)
+            assert pending is not None and history is not None
+            return pending, history
+
+    pending, history = asyncio.run(read_rows())
+    assert pending.repo_full_name == "org/repo"
+    assert pending.status == "close_pending"
+    assert pending.closed_at is None
+    assert pending.container_id == "pending-container"
+    assert pending.head_sha == "pendingsha"
+    assert history.repo_full_name == "ORG/REPO"
+    assert history.status == "closed"
+    assert history.closed_at == history_closed_at.replace(tzinfo=None)
+    assert history.container_id == "history-container"
+    assert history.head_sha == "oldhist"
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(
+                session, fake_orchestrator, noop_router
+            )
+
+    assert asyncio.run(sweep()) == 1
+    assert removed_containers == ["pending-container"]
+    assert removed_routes == ["pr-21-pending"]
+    pending, history = asyncio.run(read_rows())
+    assert pending.status == "closed"
+    assert pending.closed_at is not None
+    assert history.repo_full_name == "ORG/REPO"
+    assert history.status == "closed"
+    assert history.closed_at == history_closed_at.replace(tzinfo=None)
+    assert history.container_id == "history-container"
+
+
+def test_token_failure_keeps_closed_canonical_and_open_variant_without_collision(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+) -> None:
+    project_id = uuid.uuid4()
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    closed_id = uuid.UUID("00000000-0000-0000-0000-000000000501")
+    open_id = uuid.UUID("00000000-0000-0000-0000-000000000502")
+    closed_at = base + timedelta(minutes=1)
+
+    async def failing_token(session, project_id, **kwargs) -> str:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("app.api.routes.webhooks.installation_token", failing_token)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            expires = datetime.now(UTC) + timedelta(hours=1)
+            session.add_all([
+                PreviewDeploy(
+                    id=closed_id, project_id=project_id,
+                    repo_full_name="org/repo", pr_number=21, head_sha="closedsha",
+                    container_id="closed-container",
+                    container_name="pr-21-closed", expires_at=expires,
+                    status="closed", closed_at=closed_at,
+                    created_at=base - timedelta(minutes=1),
+                ),
+                PreviewDeploy(
+                    id=open_id, project_id=project_id,
+                    repo_full_name="Org/Repo", pr_number=21, head_sha="opensha",
+                    container_id="open-container",
+                    container_name="pr-21-open", expires_at=expires,
+                    status="deployed", created_at=base,
+                ),
+            ])
+            await session.commit()
+
+    asyncio.run(seed())
+    removed_containers: list[str] = []
+    removed_routes: list[str] = []
+
+    async def spy_remove(container_id: str, *, force: bool = False) -> None:
+        removed_containers.append(container_id)
+
+    async def spy_remove_route(route_id: str) -> None:
+        removed_routes.append(route_id)
+
+    monkeypatch.setattr(fake_orchestrator, "remove", spy_remove)
+    monkeypatch.setattr(noop_router, "remove_route", spy_remove_route)
+    payload, body = _pr_payload("opened", "newsha123", "feature")
+    response = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "token-fail-closed-canonical"),
+    )
+    assert response.status_code == 503
+    assert response.json()["status"] == "failed"
+    assert removed_containers == []
+    assert removed_routes == []
+
+    async def read_rows() -> tuple[PreviewDeploy, PreviewDeploy]:
+        async with db_session_factory() as session:
+            closed = await session.get(PreviewDeploy, closed_id)
+            opened = await session.get(PreviewDeploy, open_id)
+            assert closed is not None and opened is not None
+            return closed, opened
+
+    closed, opened = asyncio.run(read_rows())
+    assert closed.repo_full_name == "org/repo"
+    assert closed.status == "closed"
+    assert closed.closed_at == closed_at.replace(tzinfo=None)
+    assert closed.container_id == "closed-container"
+    assert closed.head_sha == "closedsha"
+    assert opened.repo_full_name == "Org/Repo"
+    assert opened.status == "failed"
+    assert opened.closed_at is None
+    assert opened.container_id == "open-container"
+    assert opened.head_sha == "opensha"
