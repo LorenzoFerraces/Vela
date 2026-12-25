@@ -196,7 +196,8 @@ async def github_webhook(
             # a healthy preview failed over a transient relink.
             if not isinstance(exc, GitHubAppNotConfiguredError):
                 await _fail_existing_preview(
-                    session, project_id, repo_full_name, pr_number, exc
+                    session, project_id, repo_full_name, pr_number, exc,
+                    orchestrator, traffic_router,
                 )
             # No delivery row exists yet: a 5xx lets GitHub auto-redeliver
             # without a committed delivery deduping the retry away.
@@ -343,26 +344,78 @@ async def _handle_closed_pull_request(
     return {"status": "received"}
 
 
+async def _lock_matching_preview_rows(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    repo_full_name: str,
+    pr_number: int,
+) -> list[PreviewDeploy]:
+    """Load all normalized matches deterministically and lock them for reconciliation."""
+    return list((await session.execute(
+        select(PreviewDeploy)
+        .where(
+            PreviewDeploy.project_id == project_id,
+            normalized_repo_expression(PreviewDeploy.repo_full_name)
+            == normalize_repo_full_name(repo_full_name),
+            PreviewDeploy.pr_number == pr_number,
+        )
+        .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
+        .with_for_update()
+    )).scalars().all())
+
+
+def _select_preview_target(
+    rows: list[PreviewDeploy], repo_full_name: str
+) -> PreviewDeploy | None:
+    """Prefer the exact normalized row, then the first open row, without touching history."""
+    normalized = normalize_repo_full_name(repo_full_name)
+    for row in rows:
+        if row.repo_full_name == normalized:
+            return row
+    for row in rows:
+        if row.closed_at is None:
+            return row
+    return rows[0] if rows else None
+
+
+async def _teardown_superseded_previews(
+    session: AsyncSession,
+    rows: list[PreviewDeploy],
+    target: PreviewDeploy | None,
+    orchestrator: ContainerOrchestrator,
+    traffic_router: TrafficRouter,
+) -> bool:
+    """Clean only other open legacy rows, leaving closed history untouched."""
+    cleanup_ok = True
+    for row in rows:
+        if (target is not None and row.id == target.id) or row.closed_at is not None:
+            continue
+        if not await teardown_preview(session, row, orchestrator, traffic_router):
+            cleanup_ok = False
+    return cleanup_ok
+
+
 async def _fail_existing_preview(
     session: AsyncSession, project_id: uuid.UUID, repo_full_name: str,
     pr_number: int | None, error: Exception,
+    orchestrator: ContainerOrchestrator, traffic_router: TrafficRouter,
 ) -> None:
     """Best-effort status update for a preview that already exists on a transient failure."""
     if pr_number is None:
         return
-    row = (
-        await session.execute(
-            select(PreviewDeploy).where(
-                PreviewDeploy.project_id == project_id,
-                normalized_repo_expression(PreviewDeploy.repo_full_name)
-                == normalize_repo_full_name(repo_full_name),
-                PreviewDeploy.pr_number == pr_number,
-            )
-        )
-    ).scalar_one_or_none()
-    if row is not None:
-        row.status = "failed"
-        await session.commit()
+    rows = await _lock_matching_preview_rows(
+        session, project_id, repo_full_name, pr_number
+    )
+    if not rows:
+        return
+    target = _select_preview_target(rows, repo_full_name)
+    assert target is not None
+    await _teardown_superseded_previews(
+        session, rows, target, orchestrator, traffic_router
+    )
+    target.repo_full_name = normalize_repo_full_name(repo_full_name)
+    target.status = "failed"
+    await session.commit()
 
 
 async def _enqueue_preview(
@@ -401,18 +454,23 @@ async def _enqueue_preview(
     expected_name = preview_config.name or f"pr-{pr_number}"
     now = datetime.now(UTC)
     expires_at = now + timedelta(seconds=config.preview_ttl_seconds)
-    row = (
-        await session.execute(
-            select(PreviewDeploy)
-            .where(
-                PreviewDeploy.project_id == project_id,
-                normalized_repo_expression(PreviewDeploy.repo_full_name)
-                == repo_full_name,
-                PreviewDeploy.pr_number == pr_number,
-            )
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
+    rows = await _lock_matching_preview_rows(
+        session, project_id, repo_full_name, pr_number
+    )
+    row = _select_preview_target(rows, repo_full_name)
+    cleanup_ok = True
+    if row is not None:
+        if not await teardown_preview(session, row, orchestrator, traffic_router):
+            cleanup_ok = False
+    if not await _teardown_superseded_previews(
+        session, rows, row, orchestrator, traffic_router
+    ):
+        cleanup_ok = False
+    if not cleanup_ok:
+        delivery.status = "failed"
+        delivery.error = "Preview cleanup is still pending"
+        await session.commit()
+        return False
     if row is None:
         row = PreviewDeploy(
             project_id=project_id, repo_full_name=repo_full_name,
@@ -421,11 +479,6 @@ async def _enqueue_preview(
         )
         session.add(row)
     else:
-        if not await teardown_preview(session, row, orchestrator, traffic_router):
-            delivery.status = "failed"
-            delivery.error = "Preview cleanup is still pending"
-            await session.commit()
-            return False
         row.repo_full_name = repo_full_name
         row.head_sha = head_sha
         row.expires_at = expires_at
