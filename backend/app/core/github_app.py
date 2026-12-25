@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import time
 import uuid
-from datetime import datetime
 
 import httpx
 import jwt
@@ -16,14 +15,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import GitHubAppNotConfiguredError
 from app.core.security.secrets import decrypt_secret
 from app.db.models import GitHubAppInstall, GitHubAppInstallationId
-
-_TokenCacheKey = tuple[uuid.UUID, str, str, str]
-_TOKEN_CACHE: dict[_TokenCacheKey, tuple[str, float]] = {}
-
-
-def _clear_token_cache() -> None:
-    """Drop cached installation tokens (tests and credential rotation)."""
-    _TOKEN_CACHE.clear()
 
 
 def verify_installation_target(
@@ -58,13 +49,12 @@ async def installation_token(
     project_id: uuid.UUID,
     *,
     installation_id: str | None = None,
-    force_refresh: bool = False,
 ) -> str:
-    """Mint an App JWT and exchange it for a project's installation token.
+    """Mint a fresh App JWT exchange for a project's installation token.
 
     ``installation_id`` binds the lookup to the installation that authorized
-    routing. ``force_refresh`` skips the cache so a webhook delivery verifies
-    installation availability before consuming its delivery ID.
+    routing. Every call performs the GitHub exchange so a revoked token is
+    never reused from a process-local cache.
     """
     install = (await session.execute(select(GitHubAppInstall))).scalar_one_or_none()
     if install is None:
@@ -83,20 +73,6 @@ async def installation_token(
             "No GitHub App installation is linked to this project"
         )
 
-    credential_revision = hashlib.sha256(
-        install.private_key_encrypted
-    ).hexdigest()
-    cache_key: _TokenCacheKey = (
-        install.id,
-        install.app_id,
-        credential_revision,
-        mapping.installation_id,
-    )
-    if not force_refresh:
-        cached = _TOKEN_CACHE.get(cache_key)
-        if cached is not None and cached[1] - 30 > time.time():
-            return cached[0]
-
     now = int(time.time())
     assertion = jwt.encode(
         {"iat": now - 60, "exp": now + 540, "iss": install.app_id},
@@ -114,14 +90,4 @@ async def installation_token(
         )
         response.raise_for_status()
         payload = response.json()
-    token = str(payload["token"])
-    expires_at = time.time() + 3600
-    raw_expiry = payload.get("expires_at")
-    if isinstance(raw_expiry, str):
-        try:
-            expires_at = datetime.fromisoformat(raw_expiry).timestamp()
-        except ValueError:
-            pass
-    # ponytail: per-process dict, no lock; duplicate mints under a burst are harmless.
-    _TOKEN_CACHE[cache_key] = (token, expires_at)
-    return token
+    return str(payload["token"])

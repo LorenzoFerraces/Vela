@@ -508,5 +508,9 @@ class WebhookRepoNotVerifiableError(VelaError):
     """GitHub does not confirm the claimed repo for the installation or the claimer."""
 
 
+class WebhookVerificationUnavailableError(VelaError):
+    """GitHub cannot verify a repository claim right now; retry later."""
+
+
 class PreviewSecretForbiddenError(VelaError):
     """A preview deploy attempted to use a production secret or env value."""

@@ -81,6 +81,7 @@ from app.core.exceptions import (
     WebhookRepoNotVerifiableError,
     WebhookRouteConflictError,
     WebhookSignatureError,
+    WebhookVerificationUnavailableError,
 )
 
 logger = logging.getLogger(__name__)
@@ -311,6 +312,16 @@ def register_exception_handlers(app) -> None:
         """Return 403 when GitHub does not confirm a webhook repo claim."""
         return JSONResponse(
             status_code=status.HTTP_403_FORBIDDEN,
+            content={"detail": str(exc)},
+        )
+
+    @app.exception_handler(WebhookVerificationUnavailableError)
+    async def webhook_verification_unavailable_handler(
+        _request: Request, exc: WebhookVerificationUnavailableError
+    ) -> JSONResponse:
+        """Return 503 when GitHub cannot verify a webhook repo claim right now."""
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"detail": str(exc)},
         )
 

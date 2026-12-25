@@ -53,6 +53,8 @@ from app.core.github_app import (
 )
 from app.core.github_webhooks import (
     ensure_webhook_claim_available,
+    normalize_repo_full_name,
+    normalized_repo_expression,
     resolve_webhook_config,
     verify_webhook_repo_claim,
 )
@@ -126,7 +128,7 @@ async def github_webhook(
         return {"status": "ignored"}
     config = resolved.config
     project_id = config.project_id
-    repo_full_name = config.repo_full_name
+    repo_full_name = normalize_repo_full_name(config.repo_full_name)
 
     existing = (
         await session.execute(
@@ -164,7 +166,6 @@ async def github_webhook(
                 session,
                 project_id,
                 installation_id=resolved.installation_id,
-                force_refresh=True,
             )
         except Exception as exc:  # noqa: BLE001 — deliberate boundary: any mint failure becomes a retryable 503, no exception escapes the receiver
             logger.warning("Installation token unavailable for %s: %s", delivery_id, exc)
@@ -234,7 +235,8 @@ async def _fail_existing_preview(
         await session.execute(
             select(PreviewDeploy).where(
                 PreviewDeploy.project_id == project_id,
-                PreviewDeploy.repo_full_name == repo_full_name,
+                normalized_repo_expression(PreviewDeploy.repo_full_name)
+                == normalize_repo_full_name(repo_full_name),
                 PreviewDeploy.pr_number == pr_number,
             )
         )
@@ -261,6 +263,7 @@ async def _enqueue_preview(
     token: str | None,
 ) -> bool:
     """Upsert the preview row and deploy the PR head through the source worker."""
+    repo_full_name = normalize_repo_full_name(repo_full_name)
     head = pull_request.get("head") or {}
     head_sha = str(head.get("sha") or "")
     clone_url = str((head.get("repo") or {}).get("clone_url") or "")
@@ -282,7 +285,8 @@ async def _enqueue_preview(
         await session.execute(
             select(PreviewDeploy).where(
                 PreviewDeploy.project_id == project_id,
-                PreviewDeploy.repo_full_name == repo_full_name,
+                normalized_repo_expression(PreviewDeploy.repo_full_name)
+                == repo_full_name,
                 PreviewDeploy.pr_number == pr_number,
             )
         )
@@ -296,6 +300,7 @@ async def _enqueue_preview(
         session.add(row)
     else:
         await teardown_preview(session, row, orchestrator, traffic_router)
+        row.repo_full_name = repo_full_name
         row.head_sha = head_sha
         row.expires_at = expires_at
         row.status = "pending"
@@ -523,11 +528,13 @@ async def _teardown_preview_row(
     orchestrator: ContainerOrchestrator,
     traffic_router: TrafficRouter,
 ) -> None:
+    repo_full_name = normalize_repo_full_name(repo_full_name)
     row = (
         await session.execute(
             select(PreviewDeploy).where(
                 PreviewDeploy.project_id == project_id,
-                PreviewDeploy.repo_full_name == repo_full_name,
+                normalized_repo_expression(PreviewDeploy.repo_full_name)
+                == repo_full_name,
                 PreviewDeploy.pr_number == pr_number,
             )
         )
@@ -556,12 +563,14 @@ async def _teardown_unresolved_closed_pr(
     pr_number = pull_request.get("number") if isinstance(pull_request.get("number"), int) else None
     if not isinstance(repo_full_name, str) or repo_full_name == "":
         return
+    repo_full_name = normalize_repo_full_name(repo_full_name)
     if pr_number is None:
         return
     rows = (
         await session.execute(
             select(PreviewDeploy).where(
-                PreviewDeploy.repo_full_name == repo_full_name,
+                normalized_repo_expression(PreviewDeploy.repo_full_name)
+                == repo_full_name,
                 PreviewDeploy.pr_number == pr_number,
                 PreviewDeploy.closed_at.is_(None),
             )
@@ -719,7 +728,7 @@ async def put_project_webhook_config(
                 mapping.account_login = body.account_login
             session.add(mapping)
 
-    row.repo_full_name = body.repo_full_name
+    row.repo_full_name = normalize_repo_full_name(body.repo_full_name)
     row.enabled = body.enabled
     row.branch_filters = list(body.branch_filters)
     row.preview_enabled = body.preview_enabled

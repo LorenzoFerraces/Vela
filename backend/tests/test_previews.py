@@ -25,6 +25,7 @@ from app.core.exceptions import (
 from app.core.previews import collect_expired_previews, preview_deploy_config
 from app.db.models import (
     GitHubAppInstall,
+    GitHubAppInstallationId,
     GitHubWebhookConfig,
     GitHubWebhookDelivery,
     PreviewDeploy,
@@ -61,17 +62,27 @@ def _stub_preview_worker(monkeypatch) -> dict[str, object]:
     return captured
 
 
-def _seed_webhook(db_session_factory, project_id, user_id) -> None:
+def _seed_webhook(
+    db_session_factory, project_id, user_id, *, linked: bool = True
+) -> None:
     from app.core.security.secrets import encrypt_secret
 
     async def seed() -> None:
         async with db_session_factory() as session:
-            session.add(
-                GitHubAppInstall(
-                    app_id="123", private_key_encrypted=encrypt_secret("pem"),
-                    webhook_secret_encrypted=encrypt_secret(WEBHOOK_SECRET),
-                )
+            install = GitHubAppInstall(
+                app_id="123", private_key_encrypted=encrypt_secret("pem"),
+                webhook_secret_encrypted=encrypt_secret(WEBHOOK_SECRET),
             )
+            session.add(install)
+            await session.flush()
+            if linked:
+                session.add(
+                    GitHubAppInstallationId(
+                        app_install_id=install.id,
+                        project_id=project_id,
+                        installation_id="987",
+                    )
+                )
             session.add(
                 GitHubWebhookConfig(
                     project_id=project_id, repo_full_name="org/repo", enabled=True,
@@ -534,13 +545,12 @@ def test_preview_deploy_then_close_removes_route_by_container_name(
     assert asyncio.run(get_preview()).status == "closed"
 
 
-def test_preview_without_app_link_returns_retryable_503(
+def test_unlinked_preview_config_is_ignored(
     api_client, db_session_factory, seeded_user
 ) -> None:
-    """An unlinked project cannot mint a token: the delivery stays uncommitted
-    (retryable) and no failed preview marker is written."""
+    """A staged config without a linked installation never routes a delivery."""
     project_id = uuid.uuid4()
-    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+    _seed_webhook(db_session_factory, project_id, seeded_user.id, linked=False)
     payload, body = _pr_payload("opened", "aaaabbbbcccc", "feature")
     delivery_id = "pr-no-app-link"
     response = api_client.post(
@@ -548,8 +558,8 @@ def test_preview_without_app_link_returns_retryable_503(
         content=body,
         headers=_headers(payload, "pull_request", delivery_id),
     )
-    assert response.status_code == 503
-    assert response.json() == {"status": "failed", "detail": "GitHub token unavailable"}
+    assert response.status_code == 200
+    assert response.json() == {"status": "ignored"}
 
     async def row_counts() -> tuple[int, int]:
         async with db_session_factory() as session:
