@@ -48,15 +48,15 @@ export default function WebhookSettings({ projectId }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [configError, setConfigError] = useState<string | null>(null)
   const [activityError, setActivityError] = useState<string | null>(null)
+  const [previewPollError, setPreviewPollError] = useState<string | null>(null)
   const [saved, setSaved] = useState(false)
   const [revokingIds, setRevokingIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   )
   const activeProjectId = useRef(projectId)
-  const pendingPreviewIds = previews
-    .filter((preview) => preview.status === 'close_pending')
-    .map((preview) => preview.id)
-    .join(',')
+  const hasPendingPreviews = previews.some(
+    (preview) => preview.status === 'close_pending',
+  )
   const hasActiveRevoke = revokingIds.size > 0
 
   useEffect(() => {
@@ -69,6 +69,7 @@ export default function WebhookSettings({ projectId }: Props) {
     setError(null)
     setConfigError(null)
     setActivityError(null)
+    setPreviewPollError(null)
     setSaved(false)
     void getWebhookConfig(projectId)
       .then((config) => {
@@ -93,6 +94,7 @@ export default function WebhookSettings({ projectId }: Props) {
         if (cancelled) return
         setDeliveries(history)
         setPreviews(previewRows)
+        setPreviewPollError(null)
       })
       .catch((loadError: unknown) => {
         if (!cancelled) setActivityError(formatApiError(loadError))
@@ -103,15 +105,18 @@ export default function WebhookSettings({ projectId }: Props) {
   }, [projectId])
 
   useEffect(() => {
-    if (pendingPreviewIds === '' || hasActiveRevoke) return
+    if (!hasPendingPreviews || hasActiveRevoke) return
     let cancelled = false
     let timer: number | undefined
     const refresh = async () => {
       try {
         const rows = await listPreviews(projectId)
-        if (!cancelled) setPreviews(rows)
+        if (!cancelled) {
+          setPreviews(rows)
+          setPreviewPollError(null)
+        }
       } catch (refreshError: unknown) {
-        if (!cancelled) setActivityError(formatApiError(refreshError))
+        if (!cancelled) setPreviewPollError(formatApiError(refreshError))
       }
       if (!cancelled) {
         timer = window.setTimeout(() => void refresh(), PENDING_POLL_MS)
@@ -122,7 +127,7 @@ export default function WebhookSettings({ projectId }: Props) {
       cancelled = true
       if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [hasActiveRevoke, pendingPreviewIds, projectId])
+  }, [hasActiveRevoke, hasPendingPreviews, projectId])
 
   function update<K extends keyof FormState>(field: K, value: FormState[K]) {
     setForm((previous) => ({ ...previous, [field]: value }))
@@ -168,6 +173,7 @@ export default function WebhookSettings({ projectId }: Props) {
     try {
       const updated = await revokePreview(requestProjectId, preview.id)
       if (activeProjectId.current !== requestProjectId) return
+      setPreviewPollError(null)
       setPreviews((previous) =>
         previous.map((row) => (row.id === preview.id ? updated : row)),
       )
@@ -285,7 +291,7 @@ export default function WebhookSettings({ projectId }: Props) {
             </p>
           ) : null}
 
-          {pendingPreviewIds !== '' ? (
+          {hasPendingPreviews ? (
             <p
               className="teams-page__hint"
               role="status"
@@ -296,6 +302,11 @@ export default function WebhookSettings({ projectId }: Props) {
           ) : null}
 
           <h4 className="teams-page__section-title">Previews</h4>
+          {previewPollError ? (
+            <p className="teams-page__hint teams-page__hint--err" role="alert">
+              {previewPollError}
+            </p>
+          ) : null}
           {previews.length === 0 ? (
             <p className="teams-page__muted">No previews yet.</p>
           ) : (
