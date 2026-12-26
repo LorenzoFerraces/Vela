@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -18,11 +19,17 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.containers.fake_orchestrator import FakeContainerOrchestrator
 from app.core.deploy.jobs import (
+    ABANDONED_JOB_ERROR,
+    JOB_HEARTBEAT_STALE_SECONDS,
     OUTCOME_RETENTION_HOURS,
     TERMINAL_JOB_TTL,
     DeployJob,
     DeployJobRegistry,
+    _as_utc,
     classify_deploy_error,
+    fail_stale_jobs,
+    run_job_heartbeat_loop,
+    run_stale_job_sweeper,
 )
 from app.core.exceptions import (
     ImageBuildError,
@@ -65,37 +72,273 @@ async def test_create_defaults_and_active_scope(registry: DeployJobRegistry) -> 
     assert await registry.active(project_ids={uuid.uuid4()}) == []
 
 
-async def test_fail_abandoned_jobs_reaps_only_pre_boot_rows(
+async def test_renew_heartbeats_updates_only_local_active_jobs(
     registry: DeployJobRegistry,
     db_session_factory: async_sessionmaker[AsyncSession],
 ) -> None:
-    from app.core.deploy.jobs import fail_abandoned_jobs
-
-    boot_time = datetime.now(UTC)
-    pre_boot = await _job(registry)
-    post_boot = await _job(registry)
+    local = await _job(registry)
+    remote = await _job(registry)
+    terminal = await _job(registry)
+    registry._tasks[local.job_id] = asyncio.create_task(asyncio.sleep(60))
+    registry._tasks[terminal.job_id] = asyncio.create_task(asyncio.sleep(60))
+    old = datetime.now(UTC) - timedelta(minutes=5)
     async with db_session_factory() as session:
-        row = await session.get(DeployJobRecord, pre_boot.job_id)
-        assert row is not None
-        # Created moments before boot — well inside the old 30-minute cutoff.
-        row.created_at = boot_time - timedelta(seconds=30)
-        row = await session.get(DeployJobRecord, post_boot.job_id)
-        assert row is not None
-        row.created_at = boot_time + timedelta(seconds=30)
+        for job_id in (local.job_id, remote.job_id, terminal.job_id):
+            row = await session.get(DeployJobRecord, job_id)
+            assert row is not None
+            row.heartbeat_at = old
+        terminal_row = await session.get(DeployJobRecord, terminal.job_id)
+        assert terminal_row is not None
+        terminal_row.status = "succeeded"
         await session.commit()
+    now = datetime.now(UTC)
+    try:
+        assert await registry.renew_heartbeats(now=now) == 1
+    finally:
+        await registry.cancel_all()
+    async with db_session_factory() as session:
+        local_row = await session.get(DeployJobRecord, local.job_id)
+        remote_row = await session.get(DeployJobRecord, remote.job_id)
+        terminal_row = await session.get(DeployJobRecord, terminal.job_id)
+        assert local_row is not None
+        assert remote_row is not None
+        assert terminal_row is not None
+        assert local_row.heartbeat_at is not None
+        assert _as_utc(local_row.heartbeat_at) == now
+        assert remote_row.heartbeat_at is not None
+        assert _as_utc(remote_row.heartbeat_at) == old
+        assert terminal_row.heartbeat_at is not None
+        assert _as_utc(terminal_row.heartbeat_at) == old
 
-    assert await fail_abandoned_jobs(db_session_factory, boot_time=boot_time) == 1
 
-    pre_boot_after = await registry.get(pre_boot.job_id)
-    assert pre_boot_after is not None
-    assert pre_boot_after.status == "failed"
-    assert pre_boot_after.error == {"code": "deploy_failed", "detail": "abandoned by restart"}
-    assert pre_boot_after.finished_at is not None
+async def test_fail_stale_jobs_reaps_only_expired_heartbeats(
+    registry: DeployJobRegistry,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    stale = await _job(registry)
+    healthy = await _job(registry)
+    boundary = await _job(registry)
+    now = datetime.now(UTC)
+    async with db_session_factory() as session:
+        stale_row = await session.get(DeployJobRecord, stale.job_id)
+        healthy_row = await session.get(DeployJobRecord, healthy.job_id)
+        boundary_row = await session.get(DeployJobRecord, boundary.job_id)
+        assert stale_row is not None
+        assert healthy_row is not None
+        assert boundary_row is not None
+        stale_row.heartbeat_at = now - timedelta(
+            seconds=JOB_HEARTBEAT_STALE_SECONDS + 1
+        )
+        healthy_row.heartbeat_at = now - timedelta(seconds=1)
+        healthy_row.created_at = now - timedelta(hours=2)
+        boundary_row.heartbeat_at = now - timedelta(
+            seconds=JOB_HEARTBEAT_STALE_SECONDS
+        )
+        await session.commit()
+    assert await fail_stale_jobs(db_session_factory, now=now) == 1
+    stale_after = await registry.get(stale.job_id)
+    healthy_after = await registry.get(healthy.job_id)
+    boundary_after = await registry.get(boundary.job_id)
+    assert stale_after is not None
+    assert healthy_after is not None
+    assert boundary_after is not None
+    assert stale_after.status == "failed"
+    assert stale_after.error == ABANDONED_JOB_ERROR
+    assert stale_after.finished_at is not None
+    assert healthy_after.status == "in_progress"
+    assert healthy_after.finished_at is None
+    assert boundary_after.status == "in_progress"
+    assert boundary_after.finished_at is None
 
-    post_boot_after = await registry.get(post_boot.job_id)
-    assert post_boot_after is not None
-    assert post_boot_after.status == "in_progress"
-    assert post_boot_after.finished_at is None
+
+async def test_fail_stale_jobs_does_not_overwrite_terminal_rows(
+    registry: DeployJobRegistry,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    job = await _job(registry)
+    await registry.complete_success(job.job_id, {"ok": True})
+    now = datetime.now(UTC)
+    async with db_session_factory() as session:
+        row = await session.get(DeployJobRecord, job.job_id)
+        assert row is not None
+        row.heartbeat_at = now - timedelta(seconds=JOB_HEARTBEAT_STALE_SECONDS + 1)
+        await session.commit()
+    assert await fail_stale_jobs(db_session_factory, now=now) == 0
+    after = await registry.get(job.job_id)
+    assert after is not None
+    assert after.status == "succeeded"
+    assert after.result == {"ok": True}
+    assert after.error is None
+
+
+async def test_terminal_update_cannot_overwrite_stale_failure(
+    registry: DeployJobRegistry,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    job = await _job(registry, kind="stack", services=["web", "api"])
+    now = datetime.now(UTC)
+    async with db_session_factory() as session:
+        row = await session.get(DeployJobRecord, job.job_id)
+        assert row is not None
+        row.heartbeat_at = now - timedelta(seconds=JOB_HEARTBEAT_STALE_SECONDS + 1)
+        await session.commit()
+    assert await fail_stale_jobs(db_session_factory, now=now) == 1
+    await registry.complete_success(job.job_id, {"ok": True})
+    await registry.complete_failure(job.job_id, {"code": "other"})
+    await registry.set_phase(job.job_id, "too-late")
+    await registry.set_services(job.job_id, ["other"])
+    await registry.set_service_state(job.job_id, "web", "running")
+    after = await registry.get(job.job_id)
+    assert after is not None
+    assert after.status == "failed"
+    assert after.error == ABANDONED_JOB_ERROR
+    assert after.result is None
+    assert after.phase == "queued"
+    assert [(service.name, service.state) for service in after.services] == [
+        ("web", "pending"),
+        ("api", "pending"),
+    ]
+    assert after.finished_at == now
+
+
+async def test_heartbeat_loop_survives_errors_and_stops_when_cancelled(
+    registry: DeployJobRegistry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+    recovered = asyncio.Event()
+
+    async def flaky_renew(*, now: datetime | None = None) -> int:
+        nonlocal attempts
+        _ = now
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("database unavailable")
+        recovered.set()
+        return 0
+
+    monkeypatch.setattr(registry, "renew_heartbeats", flaky_renew)
+    task = asyncio.create_task(run_job_heartbeat_loop(registry, interval=0.01))
+    try:
+        await asyncio.wait_for(recovered.wait(), timeout=1)
+        assert attempts >= 2
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_stale_sweeper_loop_fails_stale_job_and_stops_when_cancelled(
+    registry: DeployJobRegistry,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    stale = await _job(registry)
+    now = datetime.now(UTC)
+    async with db_session_factory() as session:
+        row = await session.get(DeployJobRecord, stale.job_id)
+        assert row is not None
+        row.heartbeat_at = now - timedelta(seconds=JOB_HEARTBEAT_STALE_SECONDS + 1)
+        await session.commit()
+    task = asyncio.create_task(
+        run_stale_job_sweeper(db_session_factory, interval=0.01)
+    )
+    try:
+        async def _wait_for_failure() -> DeployJob:
+            while True:
+                current = await registry.get(stale.job_id)
+                if current is not None and current.status == "failed":
+                    return current
+                await asyncio.sleep(0.01)
+
+        failed = await asyncio.wait_for(_wait_for_failure(), timeout=1)
+        assert failed.error == ABANDONED_JOB_ERROR
+        assert failed.finished_at is not None
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+
+async def test_lifespan_starts_heartbeat_without_loops_and_sweeper_only_on_scheduler(
+    monkeypatch: pytest.MonkeyPatch,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    from app.core.containers.orchestrator import ContainerOrchestrator
+
+    app_module = importlib.import_module("app.api.app")
+
+    calls: list[str] = []
+    stopped: list[str] = []
+
+    async def fake_heartbeat(registry: DeployJobRegistry, *, interval: float = 15) -> None:
+        _ = registry, interval
+        calls.append("heartbeat")
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            stopped.append("heartbeat")
+
+    async def fake_sweeper(factory: Any, *, interval: float = 15) -> None:
+        _ = factory, interval
+        calls.append("sweep")
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            stopped.append("sweep")
+
+    async def fake_admin(session: Any) -> None:
+        _ = session
+
+    async def noop_database() -> None:
+        return None
+
+    class EmptySessionContext:
+        async def __aenter__(self) -> object:
+            return object()
+
+        async def __aexit__(self, *args: object) -> bool:
+            return False
+
+    def factory() -> EmptySessionContext:
+        return EmptySessionContext()
+
+    async def fake_monitor() -> None:
+        return None
+
+    monkeypatch.setattr("app.e2e_support.ensure_e2e_database", noop_database)
+    monkeypatch.setattr("app.core.auth.bootstrap.ensure_admin_user", fake_admin)
+    monkeypatch.setattr("app.api.deps.get_db_session_factory", lambda: factory)
+    monkeypatch.setattr("app.db.engine.get_session_factory", lambda: factory)
+    monkeypatch.setattr(
+        "app.core.deploy.jobs.run_job_heartbeat_loop", fake_heartbeat
+    )
+    monkeypatch.setattr("app.core.deploy.jobs.run_stale_job_sweeper", fake_sweeper)
+    monkeypatch.setattr(
+        "app.core.notifications.container_monitor.run_monitoring_loop", fake_monitor
+    )
+    monkeypatch.setattr(
+        app_module, "run_preview_gc_loop", lambda session_factory: fake_monitor()
+    )
+
+    def unavailable_orchestrator() -> ContainerOrchestrator:
+        raise ProviderConnectionError("not available")
+
+    monkeypatch.setattr("app.api.deps.get_orchestrator", unavailable_orchestrator)
+
+    monkeypatch.setenv("VELA_E2E", "1")
+    monkeypatch.setenv("VELA_BACKGROUND_LOOPS_ENABLED", "0")
+    async with app_module._lifespan(app_module.create_app()):
+        await asyncio.sleep(0)
+        assert calls == ["heartbeat"]
+    assert stopped == ["heartbeat"]
+
+    calls.clear()
+    stopped.clear()
+    monkeypatch.setenv("VELA_BACKGROUND_LOOPS_ENABLED", "1")
+    async with app_module._lifespan(app_module.create_app()):
+        await asyncio.sleep(0)
+        assert calls == ["heartbeat", "sweep"]
+    assert sorted(stopped) == ["heartbeat", "sweep"]
 
 
 async def test_stack_job_service_states_in_order(

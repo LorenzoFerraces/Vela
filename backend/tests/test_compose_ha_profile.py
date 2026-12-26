@@ -20,6 +20,18 @@ def test_ha_profile_services_exist() -> None:
     assert "api" not in config["services"]["api"].get("profiles", [])
 
 
+def test_ha_profile_only_scheduler_runs_background_loops() -> None:
+    config = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    services = config["services"]
+    ha_services = [
+        name for name, service in services.items() if "ha" in service.get("profiles", [])
+    ]
+    assert sorted(ha_services) == ["api-ha", "scheduler"]
+    for name in ha_services:
+        enabled = services[name]["environment"]["VELA_BACKGROUND_LOOPS_ENABLED"]
+        assert enabled == ("1" if name == "scheduler" else "0")
+
+
 def test_ha_services_share_api_runtime_env() -> None:
     config = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
     services = config["services"]

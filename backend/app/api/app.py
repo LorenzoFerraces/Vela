@@ -40,7 +40,7 @@ from app.api.routes import (
     users,
     webhooks,
 )
-from app.core.deploy.jobs import DeployJobRegistry, fail_abandoned_jobs
+from app.core.deploy.jobs import DeployJobRegistry
 from app.core.previews import collect_expired_previews
 
 API_PREFIX = "/api"
@@ -70,6 +70,7 @@ async def _lifespan(_application: FastAPI):
         get_traffic_router,
     )
     from app.core.auth.bootstrap import ensure_admin_user
+    from app.core.deploy.jobs import run_job_heartbeat_loop, run_stale_job_sweeper
     from app.core.exceptions import ProviderConnectionError, TrafficRouterError
     from app.core.logging.collector import COLLECTOR_ENABLED, LogCollector
     from app.core.monitoring.metrics_collector import run_metrics_collector
@@ -89,64 +90,75 @@ async def _lifespan(_application: FastAPI):
     deploy_jobs = DeployJobRegistry(get_db_session_factory())
     _application.state.deploy_jobs = deploy_jobs
 
+    heartbeat_task: asyncio.Task[None] = asyncio.create_task(
+        run_job_heartbeat_loop(deploy_jobs)
+    )
+    stale_sweep_task: asyncio.Task[None] | None = None
     monitor_task: asyncio.Task[None] | None = None
     metrics_task: asyncio.Task[None] | None = None
     scaling_task: asyncio.Task[None] | None = None
     preview_gc_task: asyncio.Task[None] | None = None
     log_collector: LogCollector | None = None
 
-    if os.getenv("VELA_BACKGROUND_LOOPS_ENABLED", "1") == "1":
-        try:
-            await fail_abandoned_jobs(get_db_session_factory())
-        except Exception:
-            logger.exception("Could not clean up abandoned deploy jobs")
-        monitor_task = asyncio.create_task(run_monitoring_loop())
-        preview_gc_task = asyncio.create_task(
-            run_preview_gc_loop(get_db_session_factory())
-        )
-        try:
-            orchestrator = get_orchestrator()
-        except ProviderConnectionError as exc:
-            logger.warning(
-                "Container provider unavailable at startup (%s); metrics and scaling loops will not run.",
-                exc,
+    try:
+        if os.getenv("VELA_BACKGROUND_LOOPS_ENABLED", "1") == "1":
+            stale_sweep_task = asyncio.create_task(
+                run_stale_job_sweeper(get_db_session_factory())
             )
-        else:
-            metrics_task = asyncio.create_task(run_metrics_collector(orchestrator))
+            monitor_task = asyncio.create_task(run_monitoring_loop())
+            preview_gc_task = asyncio.create_task(
+                run_preview_gc_loop(get_db_session_factory())
+            )
             try:
-                traffic_router = get_traffic_router()
-            except (ProviderConnectionError, TrafficRouterError) as exc:
-                logger.warning(
-                    "Traffic router unavailable at startup (%s); scaling loop will not run.",
-                    exc,
-                )
-            else:
-                scaling_task = asyncio.create_task(
-                    run_scaling_loop(orchestrator, traffic_router)
-                )
-
-        if COLLECTOR_ENABLED:
-            try:
-                log_orchestrator = get_orchestrator()
+                orchestrator = get_orchestrator()
             except ProviderConnectionError as exc:
                 logger.warning(
-                    "Log collector unavailable at startup (%s); log collection will not run.",
+                    "Container provider unavailable at startup (%s); metrics and scaling loops will not run.",
                     exc,
                 )
             else:
-                log_collector = LogCollector(log_orchestrator)
-                await log_collector.start()
+                metrics_task = asyncio.create_task(run_metrics_collector(orchestrator))
+                try:
+                    traffic_router = get_traffic_router()
+                except (ProviderConnectionError, TrafficRouterError) as exc:
+                    logger.warning(
+                        "Traffic router unavailable at startup (%s); scaling loop will not run.",
+                        exc,
+                    )
+                else:
+                    scaling_task = asyncio.create_task(
+                        run_scaling_loop(orchestrator, traffic_router)
+                    )
 
-    try:
+            if COLLECTOR_ENABLED:
+                try:
+                    log_orchestrator = get_orchestrator()
+                except ProviderConnectionError as exc:
+                    logger.warning(
+                        "Log collector unavailable at startup (%s); log collection will not run.",
+                        exc,
+                    )
+                else:
+                    log_collector = LogCollector(log_orchestrator)
+                    await log_collector.start()
+
         yield
     finally:
         await deploy_jobs.cancel_all()
-        for task in (monitor_task, metrics_task, scaling_task, preview_gc_task):
+        tasks = (
+            heartbeat_task,
+            stale_sweep_task,
+            monitor_task,
+            metrics_task,
+            scaling_task,
+            preview_gc_task,
+        )
+        for task in tasks:
             if task is not None:
                 task.cancel()
         if log_collector is not None:
             await log_collector.stop()
-        for task in (monitor_task, metrics_task, scaling_task, preview_gc_task):
+        for task in tasks:
             if task is not None:
                 with suppress(asyncio.CancelledError):
                     await task
