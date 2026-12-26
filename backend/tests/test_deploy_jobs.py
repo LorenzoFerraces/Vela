@@ -231,6 +231,7 @@ async def test_heartbeat_loop_survives_errors_and_stops_when_cancelled(
 async def test_stale_sweeper_loop_fails_stale_job_and_stops_when_cancelled(
     registry: DeployJobRegistry,
     db_session_factory: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     stale = await _job(registry)
     now = datetime.now(UTC)
@@ -239,18 +240,25 @@ async def test_stale_sweeper_loop_fails_stale_job_and_stops_when_cancelled(
         assert row is not None
         row.heartbeat_at = now - timedelta(seconds=JOB_HEARTBEAT_STALE_SECONDS + 1)
         await session.commit()
+    swept = asyncio.Event()
+    original_fail_stale_jobs = fail_stale_jobs
+
+    async def signaling_fail_stale_jobs(*args: Any, **kwargs: Any) -> int:
+        count = await original_fail_stale_jobs(*args, **kwargs)
+        swept.set()
+        return count
+
+    monkeypatch.setattr(
+        "app.core.deploy.jobs.fail_stale_jobs", signaling_fail_stale_jobs
+    )
     task = asyncio.create_task(
-        run_stale_job_sweeper(db_session_factory, interval=0.01)
+        run_stale_job_sweeper(db_session_factory, interval=60)
     )
     try:
-        async def _wait_for_failure() -> DeployJob:
-            while True:
-                current = await registry.get(stale.job_id)
-                if current is not None and current.status == "failed":
-                    return current
-                await asyncio.sleep(0.01)
-
-        failed = await asyncio.wait_for(_wait_for_failure(), timeout=1)
+        await asyncio.wait_for(swept.wait(), timeout=1)
+        failed = await registry.get(stale.job_id)
+        assert failed is not None
+        assert failed.status == "failed"
         assert failed.error == ABANDONED_JOB_ERROR
         assert failed.finished_at is not None
     finally:
