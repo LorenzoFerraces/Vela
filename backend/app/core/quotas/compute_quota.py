@@ -117,6 +117,9 @@ async def team_compute_usage(
     return ComputeQuotaUsage(len(running), cpu_millicores, memory_bytes, int(deploys))
 
 
+_HOURLY_DEPLOY_KEY = "deploys_per_hour"
+
+
 async def enforce_team_compute_capacity(
     session: AsyncSession, orchestrator: ContainerOrchestrator, project_id: uuid.UUID,
     *, pending: DeployConfig | None = None,
@@ -139,10 +142,12 @@ async def enforce_team_compute_capacity(
     for key in ("running_containers", "cpu_millicores", "memory_bytes", "deploys_per_hour"):
         limit = limits[key]
         used = projected[key]
-        if limit is not None and used >= limit:
-            raise TeamComputeQuotaExceededError(
-                f"Team compute quota exceeded for {key.replace('_', ' ')}: {used} used, limit {limit}"
-            )
+        if limit is not None:
+            blocked = used >= limit if key == _HOURLY_DEPLOY_KEY else used > limit
+            if blocked:
+                raise TeamComputeQuotaExceededError(
+                    f"Team compute quota exceeded for {key.replace('_', ' ')}: {used} used, limit {limit}"
+                )
 
 
 async def team_compute_quota_summary(

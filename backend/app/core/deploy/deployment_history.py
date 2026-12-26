@@ -19,6 +19,7 @@ from app.api.schemas import (
 )
 from app.core.deploy.deploy_source_display import resolve_deploy_source_label
 from app.core.models import DeployConfig
+from app.core.secret_store import parse_secret_reference
 from app.core.security.secrets import decrypt_secret, encrypt_secret
 from app.db.models import DeploymentRecord, User
 
@@ -283,6 +284,38 @@ def _diff_dockerfile(
             lineterm="",
         )
     )
+
+
+REDACTED_VALUE = "<REDACTED>"
+
+
+def _redact_env_value(value: str) -> str:
+    return value if parse_secret_reference(value) is not None else REDACTED_VALUE
+
+
+def redact_deployment_update_diff(
+    env: DeploymentEnvDiff,
+    config: dict[str, object],
+) -> tuple[DeploymentEnvDiff, dict[str, object]]:
+    """Replace literal env values in a dry-run diff while keeping secret references."""
+    redacted_env = DeploymentEnvDiff(
+        added={key: _redact_env_value(value) for key, value in env.added.items()},
+        removed={key: _redact_env_value(value) for key, value in env.removed.items()},
+        changed={
+            key: {
+                "before": _redact_env_value(pair["before"]),
+                "after": _redact_env_value(pair["after"]),
+            }
+            for key, pair in env.changed.items()
+        },
+    )
+    redacted_config = dict(config)
+    env_vars = redacted_config.get("env_vars")
+    if isinstance(env_vars, dict):
+        redacted_config["env_vars"] = {
+            key: _redact_env_value(str(value)) for key, value in env_vars.items()
+        }
+    return redacted_env, redacted_config
 
 
 async def diff_deployments(

@@ -161,17 +161,20 @@ async def dry_run_deployment_update(
     record, snapshot, candidate = await _load_candidate(
         session, current_user, deployment_id, body
     )
+    env = _diff_env(snapshot.env_vars, candidate.env_vars)
+    config: dict[str, object] = {
+        field: diff.after
+        for field, diff in deployment_history.diff_config_fields(
+            snapshot, candidate
+        ).items()
+    }
+    env, config = deployment_history.redact_deployment_update_diff(env, config)
     return DeploymentUpdateDryRunResponse(
         left_id=record.id,
         right_id=record.id,
-        env=_diff_env(snapshot.env_vars, candidate.env_vars),
+        env=env,
         dockerfile_diff=[],
-        config={
-            field: diff.after
-            for field, diff in deployment_history.diff_config_fields(
-                snapshot, candidate
-            ).items()
-        },
+        config=config,
     )
 
 

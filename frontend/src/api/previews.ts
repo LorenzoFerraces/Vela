@@ -1,4 +1,4 @@
-import { apiDelete, apiGet } from './core'
+import { apiGet, apiRequest } from './core'
 
 export interface PreviewPublic {
   id: string
@@ -16,4 +16,7 @@ export const listPreviews = (projectId: string) =>
   apiGet<PreviewPublic[]>(`/api/projects/${projectId}/previews`)
 
 export const revokePreview = (projectId: string, previewId: string) =>
-  apiDelete(`/api/projects/${projectId}/previews/${previewId}`)
+  apiRequest<PreviewPublic>(
+    `/api/projects/${projectId}/previews/${previewId}`,
+    { method: 'DELETE' },
+  )

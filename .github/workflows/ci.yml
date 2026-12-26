@@ -108,6 +108,8 @@ jobs:
         run: npm run test:e2e
         env:
           CI: true
+          PW_API_PORT: "18000"
+          PW_VITE_PORT: "15173"
 
       - name: Upload Playwright report
         if: always()
@@ -150,6 +152,11 @@ jobs:
     timeout-minutes: 15
     # Dummy secrets so require_deployment_secrets() allows startup; VELA_E2E stays unset.
     env:
+      COMPOSE_PROJECT_NAME: vela-ci-smoke
+      VELA_WEB_PORT: "18081"
+      VELA_TRAEFIK_HTTP_PORT: "18080"
+      VELA_TRAEFIK_HTTPS_PORT: "18443"
+      VELA_TRAEFIK_DASHBOARD_PORT: "18082"
       VELA_AUTH_SECRET: ci-smoke-secret-not-for-production
       VELA_TOKEN_ENCRYPTION_KEY: aOyEhMsO-WUBHiLPBAR4NcnmSPrdGMF9TEzmyvG2jXs=
     steps:
@@ -158,14 +165,96 @@ jobs:
         run: docker compose -f docker-compose.yml config -q
       - name: Build and start stack
         run: docker compose up -d --build
-      - name: Wait for API health
+      - name: Wait for web readiness
         run: |
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8081/api/health >/dev/null; then exit 0; fi
+            if curl -fsS http://127.0.0.1:18081/api/health >/dev/null \
+              && curl -fsS http://127.0.0.1:18081/ >/dev/null; then exit 0; fi
             sleep 5
           done
-          docker compose ps
+          docker compose ps -a
           exit 1
+      - name: Smoke GitHub webhook proxy
+        run: |
+          status=$(curl -sS -o /dev/null -D /tmp/vela-webhook-get.headers \
+            -w '%{http_code}' http://127.0.0.1:18081/webhooks/github)
+          test "$status" = "405"
+          tr -d '\r' < /tmp/vela-webhook-get.headers | grep -qi '^Allow: POST$'
+          status=$(curl -sS -o /tmp/vela-webhook-body.json -w '%{http_code}' \
+            -X POST http://127.0.0.1:18081/webhooks/github \
+            -H 'Content-Type: application/json' \
+            -H 'X-GitHub-Event: ping' \
+            -H 'X-GitHub-Delivery: ci-smoke' \
+            --data '{}')
+          test "$status" = "503"
+          python3 - <<'PY'
+          import json
+          with open("/tmp/vela-webhook-body.json") as body_file:
+              assert json.load(body_file) == {"detail": "GitHub App is not configured"}
+          PY
+      - name: Verify migration round-trip in isolated database
+        run: |
+          docker compose exec -T postgres sh -c 'PGPASSWORD="$POSTGRES_PASSWORD" createdb -h 127.0.0.1 -U "$POSTGRES_USER" vela_migration_smoke'
+          migration_url="postgresql+asyncpg://${POSTGRES_USER:-vela}:${POSTGRES_PASSWORD:-vela}@postgres:5432/vela_migration_smoke"
+          run_migration() {
+            docker compose run --rm --no-deps \
+              -e VELA_DATABASE_URL="$migration_url" migrate "$@"
+          }
+          run_sql() {
+            printf '%s\n' "$1" | docker compose exec -T postgres sh -c \
+              'PGPASSWORD="$POSTGRES_PASSWORD" psql -h 127.0.0.1 -U "$POSTGRES_USER" -d vela_migration_smoke -v ON_ERROR_STOP=1 -At'
+          }
+          run_migration alembic upgrade 0027_group_c_lifecycle
+          run_sql "INSERT INTO organizations (id, name, created_at) VALUES ('00000000-0000-0000-0000-000000000001', 'keep-org', now()), ('00000000-0000-0000-0000-000000000002', 'orphan-org', now())" >/dev/null
+          run_sql "INSERT INTO projects (id, organization_id, name, created_at) VALUES ('00000000-0000-0000-0000-000000000011', '00000000-0000-0000-0000-000000000001', 'keep-project', now()), ('00000000-0000-0000-0000-000000000012', '00000000-0000-0000-0000-000000000002', 'orphan-project', now())" >/dev/null
+          run_sql "INSERT INTO github_webhook_deliveries (id, delivery_id, project_id, event, is_fork, status, received_at) VALUES ('10000000-0000-0000-0000-000000000001', 'keep-delivery', '00000000-0000-0000-0000-000000000011', 'ping', false, 'received', now()), ('10000000-0000-0000-0000-000000000002', 'orphan-delivery', '00000000-0000-0000-0000-000000000012', 'ping', false, 'received', now())" >/dev/null
+          run_sql "INSERT INTO preview_deploys (id, project_id, repo_full_name, pr_number, head_sha, expires_at, status, created_at) VALUES ('20000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000011', 'org/repo', 1, 'abc123', now() + interval '1 hour', 'pending', now())" >/dev/null
+          run_sql "INSERT INTO deploy_jobs (job_id, kind, project_id, user_id, name, source_label, status, phase, services, created_at) VALUES ('job-smoke', 'container', '00000000-0000-0000-0000-000000000011', '00000000-0000-0000-0000-000000000001', 'smoke-job', '', 'in_progress', 'queued', '[]'::json, now() - interval '2 hours')" >/dev/null
+          run_migration alembic upgrade head
+          test "$(run_sql "SELECT data_type || ':' || is_nullable FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "character varying:YES"
+          test "$(run_sql "SELECT data_type || ':' || is_nullable || ':' || upper(column_default) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "timestamp with time zone:NO:CURRENT_TIMESTAMP"
+          test "$(run_sql "SELECT count(*) FROM pg_indexes WHERE tablename = 'deploy_jobs' AND indexname = 'ix_deploy_jobs_heartbeat_at'")" = "1"
+          test "$(run_sql "SELECT heartbeat_at > created_at + interval '1 hour' AND abs(extract(epoch FROM (now() - heartbeat_at))) < 30 FROM deploy_jobs WHERE job_id = 'job-smoke'")" = "t"
+          test "$(run_sql "SELECT count(*) FROM github_webhook_deliveries WHERE project_id IS NOT NULL")" = "2"
+          test "$(run_sql "SELECT count(*) FROM preview_deploys WHERE cleanup_queue IS NULL")" = "1"
+          test "$(run_sql "SELECT data_type || ':' || is_nullable FROM information_schema.columns WHERE table_name = 'preview_deploys' AND column_name = 'cleanup_queue'")" = "json:YES"
+          test "$(run_sql "SELECT delete_rule FROM information_schema.referential_constraints rc JOIN information_schema.key_column_usage kcu ON rc.constraint_name = kcu.constraint_name AND rc.constraint_schema = kcu.constraint_schema WHERE kcu.table_name = 'github_webhook_deliveries' AND kcu.column_name = 'project_id'")" = "SET NULL"
+          run_sql "DELETE FROM projects WHERE id = '00000000-0000-0000-0000-000000000012'" >/dev/null
+          test "$(run_sql "SELECT project_id IS NULL FROM github_webhook_deliveries WHERE delivery_id = 'orphan-delivery'")" = "t"
+          run_migration alembic downgrade 0030_webhook_retry_head
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "0"
+          test "$(run_sql "SELECT count(*) FROM pg_indexes WHERE tablename = 'deploy_jobs' AND indexname = 'ix_deploy_jobs_heartbeat_at'")" = "0"
+          test "$(run_sql "SELECT data_type || ':' || is_nullable FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "character varying:YES"
+          run_migration alembic upgrade head
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "1"
+          test "$(run_sql "SELECT count(*) FROM deploy_jobs WHERE job_id = 'job-smoke'")" = "1"
+          test "$(run_sql "SELECT abs(extract(epoch FROM (now() - heartbeat_at))) < 30 FROM deploy_jobs WHERE job_id = 'job-smoke'")" = "t"
+          run_migration alembic downgrade 0028_webhook_delivery_null
+          test "$(run_sql "SELECT count(*) FROM github_webhook_deliveries")" = "2"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'preview_deploys' AND column_name = 'cleanup_queue'")" = "0"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "0"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "0"
+          run_migration alembic upgrade head
+          test "$(run_sql "SELECT count(*) FROM github_webhook_deliveries")" = "2"
+          test "$(run_sql "SELECT count(*) FROM preview_deploys")" = "1"
+          test "$(run_sql "SELECT data_type || ':' || is_nullable FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "character varying:YES"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "1"
+          run_migration alembic downgrade 0027_group_c_lifecycle
+          test "$(run_sql "SELECT count(*) FROM github_webhook_deliveries")" = "1"
+          test "$(run_sql "SELECT delivery_id FROM github_webhook_deliveries")" = "keep-delivery"
+          test "$(run_sql "SELECT count(*) FROM preview_deploys")" = "1"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "0"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "0"
+          test "$(run_sql "SELECT is_nullable FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'project_id'")" = "NO"
+          test "$(run_sql "SELECT delete_rule FROM information_schema.referential_constraints rc JOIN information_schema.key_column_usage kcu ON rc.constraint_name = kcu.constraint_name AND rc.constraint_schema = kcu.constraint_schema WHERE kcu.table_name = 'github_webhook_deliveries' AND kcu.column_name = 'project_id'")" = "CASCADE"
+          run_migration alembic upgrade head
+          test "$(run_sql "SELECT delivery_id || ':' || project_id::text FROM github_webhook_deliveries")" = "keep-delivery:00000000-0000-0000-0000-000000000011"
+          test "$(run_sql "SELECT count(*) FROM preview_deploys")" = "1"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'preview_deploys' AND column_name = 'cleanup_queue'")" = "1"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'github_webhook_deliveries' AND column_name = 'retry_head_sha'")" = "1"
+          test "$(run_sql "SELECT count(*) FROM information_schema.columns WHERE table_name = 'deploy_jobs' AND column_name = 'heartbeat_at'")" = "1"
+          test "$(run_sql "SELECT count(*) FROM deploy_jobs")" = "1"
+          test "$(run_sql "SELECT abs(extract(epoch FROM (now() - heartbeat_at))) < 30 FROM deploy_jobs WHERE job_id = 'job-smoke'")" = "t"
       - name: Tear down
         if: always()
         run: docker compose down -v

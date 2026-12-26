@@ -11,13 +11,15 @@ coroutines; Docker SDK work already runs in the threadpool).
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, or_, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import (
@@ -31,13 +33,18 @@ from app.db.models import DeployJobRecord
 DeployJobKind = Literal["container", "stack"]
 DeployJobStatus = Literal["in_progress", "succeeded", "failed"]
 
+logger = logging.getLogger(__name__)
+
 TERMINAL_JOB_TTL = 300  # seconds a terminal job stays visible to pollers
 # Retain terminal rows longer than the poller window so the 24h deploy-success
 # metric in prometheus.py sees outcomes that have aged out of ``active()``.
 OUTCOME_RETENTION_HOURS = 24
+JOB_HEARTBEAT_INTERVAL_SECONDS = 15
+JOB_HEARTBEAT_STALE_SECONDS = 90
+STALE_SWEEP_INTERVAL_SECONDS = 15
 ABANDONED_JOB_ERROR: dict[str, Any] = {
     "code": "deploy_failed",
-    "detail": "abandoned by restart",
+    "detail": "worker heartbeat expired",
 }
 
 
@@ -138,8 +145,14 @@ class DeployJobRegistry:
         self, job_id: str, change: Callable[[DeployJobRecord], None]
     ) -> None:
         async with self._session_factory() as session:
-            record = await session.get(DeployJobRecord, job_id)
-            if record is None:
+            record = (
+                await session.execute(
+                    select(DeployJobRecord)
+                    .where(DeployJobRecord.job_id == job_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if record is None or record.status != "in_progress":
                 return
             change(record)
             await session.commit()
@@ -171,26 +184,56 @@ class DeployJobRegistry:
         await self._update(job_id, change)
 
     async def complete_success(self, job_id: str, result: dict[str, Any]) -> None:
-        def change(record: DeployJobRecord) -> None:
-            if record.status == "in_progress":
-                record.status, record.result, record.finished_at = (
-                    "succeeded",
-                    result,
-                    datetime.now(UTC),
+        async with self._session_factory() as session:
+            await session.execute(
+                update(DeployJobRecord)
+                .where(
+                    DeployJobRecord.job_id == job_id,
+                    DeployJobRecord.status == "in_progress",
                 )
-
-        await self._update(job_id, change)
+                .values(
+                    status="succeeded",
+                    result=result,
+                    finished_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
 
     async def complete_failure(self, job_id: str, error: dict[str, Any]) -> None:
-        def change(record: DeployJobRecord) -> None:
-            if record.status == "in_progress":
-                record.status, record.error, record.finished_at = (
-                    "failed",
-                    error,
-                    datetime.now(UTC),
+        async with self._session_factory() as session:
+            await session.execute(
+                update(DeployJobRecord)
+                .where(
+                    DeployJobRecord.job_id == job_id,
+                    DeployJobRecord.status == "in_progress",
                 )
+                .values(
+                    status="failed",
+                    error=error,
+                    finished_at=datetime.now(UTC),
+                )
+            )
+            await session.commit()
 
-        await self._update(job_id, change)
+    async def renew_heartbeats(self, *, now: datetime | None = None) -> int:
+        job_ids = [job_id for job_id, task in self._tasks.items() if not task.done()]
+        if not job_ids:
+            return 0
+        stamp = now or datetime.now(UTC)
+        async with self._session_factory() as session:
+            result = cast(
+                CursorResult,
+                await session.execute(
+                    update(DeployJobRecord)
+                    .where(
+                        DeployJobRecord.job_id.in_(job_ids),
+                        DeployJobRecord.status == "in_progress",
+                    )
+                    .values(heartbeat_at=stamp)
+                ),
+            )
+            await session.commit()
+            return int(result.rowcount or 0)
 
     async def active(self, *, project_ids: set[uuid.UUID]) -> list[DeployJob]:
         """Visible jobs for the given projects, sweeping long-expired terminals."""
@@ -281,29 +324,55 @@ class DeployJobRegistry:
         )
 
 
-async def fail_abandoned_jobs(
+async def run_job_heartbeat_loop(
+    registry: DeployJobRegistry,
+    *,
+    interval: float = JOB_HEARTBEAT_INTERVAL_SECONDS,
+) -> None:
+    while True:
+        try:
+            await registry.renew_heartbeats()
+        except Exception:
+            logger.exception("Could not renew deploy job heartbeats")
+        await asyncio.sleep(interval)
+
+
+async def fail_stale_jobs(
     session_factory: async_sessionmaker[AsyncSession],
     *,
-    boot_time: datetime | None = None,
+    now: datetime | None = None,
+    stale_after_seconds: int = JOB_HEARTBEAT_STALE_SECONDS,
 ) -> int:
-    """Mark in_progress jobs created before this process boot as failed.
-
-    Called once at lifespan startup on the replica that owns background loops,
-    so a live worker on another replica is never reaped. Rows created after boot
-    belong to live workers and are left untouched.
-    """
-    if boot_time is None:
-        boot_time = datetime.now(UTC)
+    stamp = now or datetime.now(UTC)
+    cutoff = stamp - timedelta(seconds=stale_after_seconds)
     async with session_factory() as session:
-        rows = (await session.execute(
-            select(DeployJobRecord).where(
-                DeployJobRecord.status == "in_progress",
-                DeployJobRecord.created_at < boot_time,
-            )
-        )).scalars().all()
-        for record in rows:
-            record.status = "failed"
-            record.error = dict(ABANDONED_JOB_ERROR)
-            record.finished_at = boot_time
+        result = cast(
+            CursorResult,
+            await session.execute(
+                update(DeployJobRecord)
+                .where(
+                    DeployJobRecord.status == "in_progress",
+                    DeployJobRecord.heartbeat_at < cutoff,
+                )
+                .values(
+                    status="failed",
+                    error=dict(ABANDONED_JOB_ERROR),
+                    finished_at=stamp,
+                )
+            ),
+        )
         await session.commit()
-        return len(rows)
+        return int(result.rowcount or 0)
+
+
+async def run_stale_job_sweeper(
+    session_factory: async_sessionmaker[AsyncSession],
+    *,
+    interval: float = STALE_SWEEP_INTERVAL_SECONDS,
+) -> None:
+    while True:
+        try:
+            await fail_stale_jobs(session_factory)
+        except Exception:
+            logger.exception("Could not sweep stale deploy jobs")
+        await asyncio.sleep(interval)

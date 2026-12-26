@@ -393,7 +393,7 @@ async def list_project_previews(
 
 @router.delete(
     "/{project_id}/previews/{preview_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=PreviewPublic,
 )
 async def revoke_project_preview(
     project_id: uuid.UUID,
@@ -402,15 +402,20 @@ async def revoke_project_preview(
     session: Annotated[AsyncSession, Depends(get_db)],
     orchestrator: Annotated[ContainerOrchestrator, Depends(get_orchestrator)],
     traffic_router: Annotated[TrafficRouter, Depends(get_traffic_router)],
-) -> None:
+) -> PreviewPublic:
     await require_membership(
         session, project_id=project_id, user_id=current_user.id
     )
-    row = await session.get(PreviewDeploy, preview_id)
-    if row is None or row.project_id != project_id:
+    row = (await session.execute(
+        select(PreviewDeploy)
+        .where(PreviewDeploy.id == preview_id, PreviewDeploy.project_id == project_id)
+        .with_for_update()
+    )).scalar_one_or_none()
+    if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Preview not found.")
     await teardown_preview(session, row, orchestrator, traffic_router, status="closed")
     await session.commit()
+    return PreviewPublic.model_validate(row)
 
 
 @router.patch(

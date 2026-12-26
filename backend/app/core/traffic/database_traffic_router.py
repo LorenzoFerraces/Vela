@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.exceptions import RouteNotFoundError
+from app.core.traffic.file_lock import InterProcessFileLock
 from app.core.traffic.traefik_file_traffic_router import (
     _atomic_write_bytes,
     _build_traefik_document,
@@ -16,6 +19,21 @@ from app.core.traffic.traefik_file_traffic_router import (
 from app.core.traffic.traffic_models import BackendServer, RouteInfo, RouteSpec
 from app.core.traffic.traffic_router import TrafficRouter
 from app.db.models import TrafficRouteRecord
+
+
+async def _run_to_completion[T](func: Callable[[], T]) -> T:
+    task = asyncio.create_task(asyncio.to_thread(func))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                continue
+        if task.done() and not task.cancelled():
+            task.exception()
+        raise
 
 
 class DatabaseTrafficRouter(TrafficRouter):
@@ -30,6 +48,11 @@ class DatabaseTrafficRouter(TrafficRouter):
         self.traefik_dynamic_file = traefik_dynamic_file.resolve()
         self._reload_container = reload_container
         self._lock = asyncio.Lock()
+        self._publish_lock = InterProcessFileLock(
+            self.traefik_dynamic_file.with_name(
+                self.traefik_dynamic_file.name + ".lock"
+            )
+        )
 
     async def _all_specs(self, session: AsyncSession) -> list[RouteSpec]:
         rows = (await session.execute(select(TrafficRouteRecord))).scalars().all()
@@ -47,18 +70,22 @@ class DatabaseTrafficRouter(TrafficRouter):
             for row in rows
         ]
 
+    @asynccontextmanager
+    async def _locked_session(self) -> AsyncIterator[AsyncSession]:
+        async with self._lock, self._publish_lock, self._session_factory() as session:
+            yield session
+
     async def _write_document(self, specs: list[RouteSpec]) -> None:
         document = _build_traefik_document(specs)
-        await asyncio.to_thread(
-            _atomic_write_bytes,
-            self.traefik_dynamic_file,
-            json.dumps(document, indent=2, sort_keys=True).encode("utf-8"),
+        payload = json.dumps(document, indent=2, sort_keys=True).encode("utf-8")
+        await _run_to_completion(
+            lambda: _atomic_write_bytes(self.traefik_dynamic_file, payload)
         )
         if self._reload_container:
             _reload_traefik_container_sighup(self._reload_container)
 
     async def upsert_route(self, spec: RouteSpec) -> RouteInfo:
-        async with self._lock, self._session_factory() as session:
+        async with self._locked_session() as session:
             record = await session.get(TrafficRouteRecord, spec.route_id)
             if record is None:
                 session.add(
@@ -85,7 +112,7 @@ class DatabaseTrafficRouter(TrafficRouter):
         return RouteInfo.from_spec(spec)
 
     async def remove_route(self, route_id: str) -> None:
-        async with self._lock, self._session_factory() as session:
+        async with self._locked_session() as session:
             record = await session.get(TrafficRouteRecord, route_id)
             if record is None:
                 raise RouteNotFoundError(f"Route {route_id} not found")

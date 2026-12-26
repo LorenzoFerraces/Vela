@@ -24,6 +24,7 @@ export default function UserMenu({ user, onLogout }: UserMenuProps) {
     if (!open) {
       return
     }
+    const trigger = triggerRef.current
     function onMouseDown(event: MouseEvent) {
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
         setOpen(false)
@@ -40,7 +41,7 @@ export default function UserMenu({ user, onLogout }: UserMenuProps) {
     return () => {
       document.removeEventListener('mousedown', onMouseDown)
       window.removeEventListener('keydown', onKeyDown)
-      triggerRef.current?.focus()
+      trigger?.focus()
     }
   }, [open])
 

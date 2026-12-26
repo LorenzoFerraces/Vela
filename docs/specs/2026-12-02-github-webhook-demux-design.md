@@ -27,9 +27,11 @@ its own database, encrypted with `VELA_TOKEN_ENCRYPTION_KEY`.
    `GitHubWebhookConfig`. Because one installation serves many projects,
    exactly one config must match `(installation, repo)`; zero or several
    matches are ignored. Legacy payloads without an `installation` object fall
-   back to a unique match on `repo_full_name` alone.
-3. Cache installation tokens in-process, keyed by installation ID, with a
-   30-second expiry skew. No lock and no new dependency.
+   back to a unique match on `repo_full_name` only through a mapping linked to
+   the current App; unlinked staged configs never route. Repository names are
+   normalized on write and compared case-insensitively.
+3. Always mint installation tokens fresh on each call, keyed by the resolved
+   installation ID. No process-local cache and no expiry skew.
 4. No database migration.
 
 ## Non-goals
@@ -72,13 +74,14 @@ New handler order:
      `enabled=True`. Exactly one row resolves the project; zero or several
      mean `{"status":"ignored"}`.
    - Without an `installation` object, resolve a legacy delivery by a unique
-     enabled `repo_full_name` match; ambiguous or missing means ignored.
+     enabled `repo_full_name` match through a mapping for the current App;
+     ambiguous, unlinked, or missing means ignored.
 6. Dedup by `X-GitHub-Delivery` against `GitHubWebhookDelivery.delivery_id`.
    This moves after resolution because the delivery row has a NOT NULL
    `project_id` FK (L161-179). Existing hit returns `{"status":"duplicate"}`.
-7. Mint the installation token through the cache below. Preserve the current
-   behaviour of failing with 503 *before* inserting the delivery row (L140-159)
-   so GitHub retries transient token-mint failures.
+7. Mint the installation token through the fresh exchange below. Preserve the
+   current behaviour of failing with 503 *before* inserting the delivery row
+   (L140-159) so GitHub retries transient token-mint failures.
 8. Insert the delivery and dispatch as today (L181-200): preview enqueue, PR
    close teardown, push deploy, otherwise `{"status":"received"}`.
 
@@ -86,21 +89,20 @@ The app config APIs (L531-695) and the router inclusion at
 `backend/app/api/app.py:356` are unchanged. The receiver stays outside `/api`
 because HMAC is its only authentication.
 
-### 2. Token cache ÔÇö `backend/app/core/github_app.py`
+### 2. Fresh installation tokens — `backend/app/core/github_app.py`
 
-Keep `installation_token(session: AsyncSession, project_id: uuid.UUID) -> str`
-(L34-66) so both callers ÔÇö `webhooks.py:146` and
-`backend/app/core/deploy/github_auth.py:40` ÔÇö stay unchanged.
+Keep `installation_token(session: AsyncSession, project_id: uuid.UUID, *,
+installation_id: str | None = None) -> str` with both callers —
+`webhooks.py` and `backend/app/core/deploy/github_auth.py` — minting fresh.
 
-Add a module-level `dict[str, tuple[str, float]]` keyed by **installation ID**:
+On every call:
 
-- On call, resolve the installation ID through the existing
-  `GitHubAppInstallationId` lookup, then return the cached token when
-  `time.time() < expires_at - 30`.
-- On mint, store GitHub's `expires_at` from the access-token response.
-- Expose `_clear_token_cache()` for tests.
+- Resolve the installation through the existing `GitHubAppInstallationId`
+  lookup, optionally bounded by `installation_id`.
+- Build a fresh App JWT and POST it to GitHub's access-tokens endpoint.
+- Return GitHub's access token without storing it in process memory.
 
-No lock: under a burst a few duplicate mints are possible and harmless.
+No cache, no expiry skew, no lock, and no test-only cache clearing helper.
 Token contents are short-lived and never logged.
 
 ### 3. Companion changes
@@ -125,9 +127,8 @@ Token contents are short-lived and never logged.
 - Update the OpenAPI assertion at `test_webhooks.py:303-306` to the new path.
 - Add cases: resolves project by installation ID + repo; unknown installation
   or repo returns ignored; wrong installation-target headers return 400;
-  missing `installation`/`repository` fields do not 500; token cache reuses a
-  token before expiry and mints after expiry; dedup still returns duplicate.
-- Clear the token cache between tests via `_clear_token_cache()`.
+  missing `installation`/`repository` fields do not 500; every call mints a
+  fresh installation token; dedup still returns duplicate.
 - Frontend E2E specs post to config APIs only (`teams.spec.ts`,
   `previews.spec.ts`), so no receiver URL changes are needed there.
 

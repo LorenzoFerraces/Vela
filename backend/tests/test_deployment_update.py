@@ -24,13 +24,16 @@ from app.db.models import DeploymentRecord
 from tests.test_deploy_jobs import wait_for_deploy
 
 
-def _seed_deployment(api_client: TestClient) -> str:
+def _seed_deployment(
+    api_client: TestClient,
+    env_vars: dict[str, str] | None = None,
+) -> str:
     accepted = api_client.post(
         "/api/containers/run",
         json={
             "source_kind": "image",
             "image_ref": "nginx:alpine",
-            "env_vars": {"A": "1"},
+            "env_vars": env_vars if env_vars is not None else {"A": "1"},
         },
     )
     assert accepted.status_code == 202, accepted.text
@@ -63,9 +66,76 @@ def test_dry_run_returns_non_secret_config_diff(api_client: TestClient) -> None:
     )
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["env"]["added"]["B"] == "2"
+    assert body["env"]["added"]["B"] == "<REDACTED>"
     assert body["config"]["command"] == ["node", "app.js"]
     assert "secret" not in str(body["config"])
+
+
+def test_dry_run_redacts_env_data_everywhere_and_keeps_secret_refs(
+    api_client: TestClient,
+    db_session_factory: async_sessionmaker[AsyncSession],
+) -> None:
+    deployment_id = _seed_deployment(
+        api_client,
+        env_vars={"TOKEN": "literal-old-123", "OTHER": "literal-other-000"},
+    )
+    response = api_client.post(
+        f"/api/deployments/{deployment_id}/dry-run",
+        json={
+            "env_vars": {
+                "TOKEN": "literal-new-456",
+                "DB": "secret://DB_URL@latest",
+                "ADDED": "literal-added-789",
+            },
+            "command": ["sh", "-c", "echo keep-command"],
+            "labels": {"note": "keep-label"},
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body == {
+        "left_id": deployment_id,
+        "right_id": deployment_id,
+        "env": {
+            "added": {
+                "ADDED": "<REDACTED>",
+                "DB": "secret://DB_URL@latest",
+            },
+            "removed": {"OTHER": "<REDACTED>"},
+            "changed": {
+                "TOKEN": {"before": "<REDACTED>", "after": "<REDACTED>"},
+            },
+        },
+        "dockerfile_diff": [],
+        "config": {
+            "env_vars": {
+                "TOKEN": "<REDACTED>",
+                "DB": "secret://DB_URL@latest",
+                "ADDED": "<REDACTED>",
+            },
+            "command": ["sh", "-c", "echo keep-command"],
+            "labels": {"note": "keep-label"},
+        },
+    }
+    assert "literal-old-123" not in response.text
+    assert "literal-new-456" not in response.text
+    assert "literal-added-789" not in response.text
+    assert "literal-other-000" not in response.text
+
+    records = _all_records(db_session_factory)
+    assert len(records) == 1
+
+    async def load_snapshot() -> DeployConfig:
+        async with db_session_factory() as session:
+            config = await load_deploy_config_snapshot(session, records[0].container_id)
+            assert config is not None
+            return config
+
+    persisted = asyncio.run(load_snapshot())
+    assert persisted.env_vars == {
+        "TOKEN": "literal-old-123",
+        "OTHER": "literal-other-000",
+    }
 
 
 def test_identity_change_requires_recreate(api_client: TestClient) -> None:
