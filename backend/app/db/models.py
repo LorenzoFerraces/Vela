@@ -807,7 +807,11 @@ class GitHubWebhookDelivery(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     delivery_id: Mapped[str] = mapped_column(String(128), nullable=False, unique=True, index=True)
-    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), ForeignKey("projects.id", ondelete="CASCADE"), nullable=False)
+    project_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     repo_full_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
     event: Mapped[str] = mapped_column(String(64), nullable=False)
     action: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -837,3 +841,6 @@ class PreviewDeploy(Base):
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleanup_queue: Mapped[list[dict[str, str | None]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )

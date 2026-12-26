@@ -16,6 +16,8 @@ export interface WebhookConfigPublic {
   branch_filters: string[]
   preview_enabled: boolean
   preview_ttl_seconds: number
+  installation_id: string | null
+  account_login: string | null
 }
 
 export interface WebhookDeliveryPublic {
@@ -41,6 +43,7 @@ export interface WebhookConfigUpdate {
   branch_filters: string[]
   preview_enabled: boolean
   preview_ttl_seconds: number
+  installation_id?: string | null
 }
 
 export const getGithubAppConfig = () =>
@@ -61,6 +64,26 @@ export const setWebhookConfig = (
 ) =>
   apiPut<WebhookConfigPublic, WebhookConfigUpdate>(
     `/api/projects/${projectId}/github-webhook`,
+    body,
+  )
+
+export interface InstallationLinkPublic {
+  project_id: string
+  installation_id: string
+  account_login: string | null
+}
+
+export interface InstallationLinkUpdate {
+  installation_id: string
+  account_login?: string | null
+}
+
+export const setInstallationLink = (
+  projectId: string,
+  body: InstallationLinkUpdate,
+) =>
+  apiPut<InstallationLinkPublic, InstallationLinkUpdate>(
+    `/api/projects/${projectId}/github-webhook/installation`,
     body,
   )
 
