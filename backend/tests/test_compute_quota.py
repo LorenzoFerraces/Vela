@@ -149,7 +149,10 @@ async def test_enforcement_raises_when_over_quota(quota_db: AsyncSession) -> Non
     orchestrator = FakeContainerOrchestrator()
     orchestrator.seed_container(_info(project.id, container_id))
     with pytest.raises(TeamComputeQuotaExceededError) as excinfo:
-        await enforce_team_compute_capacity(quota_db, orchestrator, project.id)
+        await enforce_team_compute_capacity(
+            quota_db, orchestrator, project.id,
+            pending=DeployConfig(image="nginx", name="web2"),
+        )
     assert "running containers" in str(excinfo.value)
 
 
@@ -185,3 +188,73 @@ async def test_pending_allocation_counts_toward_quota(
             quota_db, orchestrator, project.id,
             pending=DeployConfig(image="nginx", memory_limit=512),
         )
+
+
+@pytest.mark.asyncio
+async def test_first_container_and_exact_capacity_projections_succeed(quota_db: AsyncSession) -> None:
+    project, container_id = await _seed(quota_db, max_running=1)
+    orchestrator = FakeContainerOrchestrator()
+    pending = DeployConfig(image="nginx", name="web2", cpu_limit=0.5, memory_limit=512)
+    await enforce_team_compute_capacity(quota_db, orchestrator, project.id, pending=pending)
+
+    project.max_running_containers = 2
+    project.max_cpu_millicores = 1000
+    project.max_memory_bytes = 1024 * 1024**2
+    await quota_db.commit()
+    orchestrator.seed_container(_info(project.id, container_id))
+    await enforce_team_compute_capacity(quota_db, orchestrator, project.id, pending=pending)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("column", "limit", "match"),
+    [
+        ("max_running_containers", 1, "running containers"),
+        ("max_cpu_millicores", 999, "cpu millicores"),
+        ("max_memory_bytes", 1023 * 1024**2, "memory bytes"),
+    ],
+)
+async def test_projection_above_each_capacity_limit_is_rejected(
+    quota_db: AsyncSession, column: str, limit: int, match: str,
+) -> None:
+    project, container_id = await _seed(quota_db)
+    if column == "max_running_containers":
+        project.max_running_containers = 1
+    elif column == "max_cpu_millicores":
+        project.max_cpu_millicores = limit
+    else:
+        project.max_memory_bytes = limit
+    await quota_db.commit()
+    orchestrator = FakeContainerOrchestrator()
+    orchestrator.seed_container(_info(project.id, container_id))
+    pending = DeployConfig(image="nginx", name="web2", cpu_limit=0.5, memory_limit=512)
+    with pytest.raises(TeamComputeQuotaExceededError, match=match):
+        await enforce_team_compute_capacity(quota_db, orchestrator, project.id, pending=pending)
+
+
+@pytest.mark.asyncio
+async def test_hourly_deploy_boundary_and_ge_reporting_are_preserved(
+    quota_db: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.core.quotas.compute_quota import team_compute_quota_summary
+
+    project, container_id = await _seed(quota_db, max_running=1)
+    project.max_deploys_per_hour = 1
+    hourly_user = User(id=uuid.uuid4(), email="hourly@example.com")
+    quota_db.add(hourly_user)
+    await quota_db.commit()
+    for index in (1, 2):
+        quota_db.add(DeploymentRecord(
+            user_id=hourly_user.id, project_id=project.id,
+            container_id=f"hourly-{index}", container_name="web",
+            source_kind="image", source_ref="nginx", image_tag="nginx:latest",
+            container_port=80, deploy_config=DeployConfig(image="nginx").model_dump(mode="json"),
+        ))
+    await quota_db.commit()
+    orchestrator = FakeContainerOrchestrator()
+    orchestrator.seed_container(_info(project.id, container_id))
+    with pytest.raises(TeamComputeQuotaExceededError, match="deploys per hour"):
+        await enforce_team_compute_capacity(quota_db, orchestrator, project.id)
+    summary = await team_compute_quota_summary(quota_db, orchestrator, project)
+    assert summary.over_quota["running_containers"] is True
+    assert summary.over_quota["deploys_per_hour"] is True
