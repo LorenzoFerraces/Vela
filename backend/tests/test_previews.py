@@ -2794,3 +2794,70 @@ def test_cleanup_failure_marker_only_for_pre_schedule_teardown(
     column = GitHubWebhookDelivery.__table__.c.retry_head_sha
     assert column.nullable
     assert column.type.length == 64
+
+
+def _seed_revocable_preview(db_session_factory, seeded_user):
+    from app.core.projects.repository import get_personal_project_id
+
+    async def seed():
+        async with db_session_factory() as session:
+            user = await session.get(User, seeded_user.id)
+            assert user is not None
+            project_id = await get_personal_project_id(session, user)
+            row = PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=41,
+                head_sha="cafe", container_id="preview-container",
+                container_name="pr-41-cafe",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            )
+            session.add(row)
+            await session.commit()
+            return project_id, row.id
+
+    return asyncio.run(seed())
+
+
+def test_manual_revoke_returns_authoritative_closed_state(
+    api_client, db_session_factory, seeded_user, fake_orchestrator, noop_router
+):
+    project_id, preview_id = _seed_revocable_preview(db_session_factory, seeded_user)
+    response = api_client.delete(f"/api/projects/{project_id}/previews/{preview_id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "closed" and body["closed_at"] is not None
+    listed = api_client.get(f"/api/projects/{project_id}/previews").json()
+    assert next(row for row in listed if row["id"] == str(preview_id))["status"] == "closed"
+
+
+def test_manual_revoke_cleanup_failure_returns_close_pending_then_gc_closes(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    project_id, preview_id = _seed_revocable_preview(db_session_factory, seeded_user)
+    state = {"fail": True}
+    original_remove = fake_orchestrator.remove
+
+    async def flaky_remove(container_id: str, *, force: bool = False) -> None:
+        if state["fail"]:
+            raise RuntimeError("provider down")
+        await original_remove(container_id, force=force)
+
+    monkeypatch.setattr(fake_orchestrator, "remove", flaky_remove)
+    response = api_client.delete(f"/api/projects/{project_id}/previews/{preview_id}")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "close_pending" and body["closed_at"] is None
+    listed = api_client.get(f"/api/projects/{project_id}/previews").json()
+    assert next(row for row in listed if row["id"] == str(preview_id))["status"] == "close_pending"
+
+    state["fail"] = False
+
+    async def sweep() -> int:
+        async with db_session_factory() as session:
+            return await collect_expired_previews(session, fake_orchestrator, noop_router)
+
+    assert asyncio.run(sweep()) == 1
+    listed = api_client.get(f"/api/projects/{project_id}/previews").json()
+    closed = next(row for row in listed if row["id"] == str(preview_id))
+    assert closed["status"] == "closed" and closed["closed_at"] is not None
