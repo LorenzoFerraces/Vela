@@ -163,7 +163,7 @@ async def github_webhook(
     pr_number = pull_request.get("number") if isinstance(pull_request.get("number"), int) else None
     head = pull_request.get("head") or {}
     head_sha = str(head.get("sha") or "")
-    is_fork = bool(((head.get("repo") or {}).get("fork", False)))
+    is_fork = bool((head.get("repo") or {}).get("fork", False))
     action = body.get("action")
     preview_action = (
         event == "pull_request" and config.preview_enabled and pr_number is not None
@@ -332,7 +332,7 @@ async def _handle_closed_pull_request(
         action="closed",
         branch=None,
         pr_number=pr_number,
-        is_fork=bool(((head.get("repo") or {}).get("fork", False))),
+        is_fork=bool((head.get("repo") or {}).get("fork", False)),
         status="close_pending",
     )
     session.add(delivery)
@@ -564,9 +564,10 @@ async def _enqueue_preview(
     )
     row = _select_preview_target(rows, repo_full_name)
     cleanup_ok = True
-    if row is not None:
-        if not await teardown_preview(session, row, orchestrator, traffic_router):
-            cleanup_ok = False
+    if row is not None and not await teardown_preview(
+        session, row, orchestrator, traffic_router
+    ):
+        cleanup_ok = False
     if not await _teardown_superseded_previews(
         session, rows, row, orchestrator, traffic_router
     ):

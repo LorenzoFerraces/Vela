@@ -3,6 +3,7 @@ from pathlib import Path
 import yaml
 
 COMPOSE = Path(__file__).resolve().parents[2] / "docker-compose.yml"
+WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
 
 DB_URL = (
     "postgresql+asyncpg://${POSTGRES_USER:-vela}:${POSTGRES_PASSWORD:-vela}"
@@ -10,8 +11,54 @@ DB_URL = (
 )
 
 
+def _compose() -> dict:
+    return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+
+
+def _traefik_service() -> dict:
+    return _compose()["services"]["traefik"]
+
+
+def test_compose_host_ports_default_to_production_and_are_env_overridable() -> None:
+    traefik_ports = _traefik_service()["ports"]
+    assert traefik_ports == [
+        "${VELA_TRAEFIK_HTTP_PORT:-80}:80",
+        "${VELA_TRAEFIK_HTTPS_PORT:-443}:443",
+        "127.0.0.1:${VELA_TRAEFIK_DASHBOARD_PORT:-8080}:8080",
+    ]
+    web_ports = _compose()["services"]["web"]["ports"]
+    assert web_ports == ["${VELA_WEB_PORT:-8081}:8080"]
+
+
+def test_ci_workflow_uses_isolated_host_ports() -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    infra_env = workflow["jobs"]["infra-smoke"]["env"]
+    assert infra_env["COMPOSE_PROJECT_NAME"] == "vela-ci-smoke"
+    assert infra_env["VELA_WEB_PORT"] == "18081"
+    assert infra_env["VELA_TRAEFIK_HTTP_PORT"] == "18080"
+    assert infra_env["VELA_TRAEFIK_HTTPS_PORT"] == "18443"
+    assert infra_env["VELA_TRAEFIK_DASHBOARD_PORT"] == "18082"
+    readiness = next(
+        step for step in workflow["jobs"]["infra-smoke"]["steps"]
+        if step.get("name") == "Wait for web readiness"
+    )
+    assert "http://127.0.0.1:18081/api/health" in readiness["run"]
+    assert "http://127.0.0.1:8081" not in readiness["run"]
+    infra_runs = [
+        step.get("run", "") for step in workflow["jobs"]["infra-smoke"]["steps"]
+    ]
+    assert any("http://127.0.0.1:18081/webhooks/github" in run for run in infra_runs)
+    assert all("http://127.0.0.1:8081" not in run for run in infra_runs)
+    playwright = next(
+        step for step in workflow["jobs"]["e2e"]["steps"]
+        if step.get("name") == "Run Playwright tests"
+    )
+    assert playwright["env"]["PW_API_PORT"] == "18000"
+    assert playwright["env"]["PW_VITE_PORT"] == "15173"
+
+
 def test_ha_profile_services_exist() -> None:
-    config = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    config = _compose()
     services = config["services"]
     assert services["api-ha"]["profiles"] == ["ha"]
     assert services["scheduler"]["profiles"] == ["ha"]

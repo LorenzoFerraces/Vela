@@ -6,6 +6,7 @@ import os
 import sys
 from pathlib import Path
 from types import TracebackType
+from typing import Self
 
 _LOCK_RETRY_SECONDS = 0.05
 _CONTENTION_ERRNOS = frozenset(
@@ -35,7 +36,7 @@ class InterProcessFileLock:
             raise
         return True
 
-    async def __aenter__(self) -> InterProcessFileLock:
+    async def __aenter__(self) -> Self:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:

@@ -166,7 +166,11 @@ def test_webhook_dedups_delivery_ids(
     import uuid
 
     from app.core.security.secrets import encrypt_secret
-    from app.db.models import GitHubAppInstall, GitHubAppInstallationId, GitHubWebhookConfig
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
 
     project_id = uuid.uuid4()
 
@@ -407,7 +411,11 @@ def test_push_triggers_git_source_deploy(
     import asyncio
 
     from app.core.security.secrets import encrypt_secret
-    from app.db.models import GitHubAppInstall, GitHubAppInstallationId, GitHubWebhookConfig
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
 
     project_id = uuid.uuid4()
 
@@ -484,7 +492,11 @@ def test_tag_push_is_ignored_without_branch_filters(
     import asyncio
 
     from app.core.security.secrets import encrypt_secret
-    from app.db.models import GitHubAppInstall, GitHubAppInstallationId, GitHubWebhookConfig
+    from app.db.models import (
+        GitHubAppInstall,
+        GitHubAppInstallationId,
+        GitHubWebhookConfig,
+    )
 
     project_id = uuid.uuid4()
 

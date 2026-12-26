@@ -2601,7 +2601,7 @@ def test_same_id_retry_rejects_changed_head_identity(
     fake_orchestrator, noop_router,
 ):
     state = {"fail": True}
-    _, _, _, headers, captured = _seed_marker_delivery(
+    _, _, _, _unused_headers, captured = _seed_marker_delivery(
         api_client, db_session_factory, seeded_user, monkeypatch,
         fake_orchestrator, "head-identity", state,
     )

@@ -53,7 +53,7 @@ const e2eApiEnv: Record<string, string> = {
   // so Clerk stays disabled and E2E never loads the real Clerk script.
   VELA_CLERK_PUBLISHABLE_KEY: '',
   VELA_DISABLE_RATE_LIMIT: '1',
-  VELA_ALLOWED_ORIGINS: 'http://127.0.0.1:5173',
+  VELA_ALLOWED_ORIGINS: `http://127.0.0.1:${e2eVitePort}`,
   VELA_FAKE_ORCHESTRATOR: '1',
   VELA_DATABASE_URL: `sqlite+aiosqlite:///${e2eDatabasePath.replace(/\\/g, '/')}`,
   VELA_AUTH_SECRET: 'e2e-test-secret-do-not-use-in-prod',

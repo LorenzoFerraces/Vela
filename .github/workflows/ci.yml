@@ -108,6 +108,8 @@ jobs:
         run: npm run test:e2e
         env:
           CI: true
+          PW_API_PORT: "18000"
+          PW_VITE_PORT: "15173"
 
       - name: Upload Playwright report
         if: always()
@@ -151,6 +153,10 @@ jobs:
     # Dummy secrets so require_deployment_secrets() allows startup; VELA_E2E stays unset.
     env:
       COMPOSE_PROJECT_NAME: vela-ci-smoke
+      VELA_WEB_PORT: "18081"
+      VELA_TRAEFIK_HTTP_PORT: "18080"
+      VELA_TRAEFIK_HTTPS_PORT: "18443"
+      VELA_TRAEFIK_DASHBOARD_PORT: "18082"
       VELA_AUTH_SECRET: ci-smoke-secret-not-for-production
       VELA_TOKEN_ENCRYPTION_KEY: aOyEhMsO-WUBHiLPBAR4NcnmSPrdGMF9TEzmyvG2jXs=
     steps:
@@ -162,8 +168,8 @@ jobs:
       - name: Wait for web readiness
         run: |
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8081/api/health >/dev/null \
-              && curl -fsS http://127.0.0.1:8081/ >/dev/null; then exit 0; fi
+            if curl -fsS http://127.0.0.1:18081/api/health >/dev/null \
+              && curl -fsS http://127.0.0.1:18081/ >/dev/null; then exit 0; fi
             sleep 5
           done
           docker compose ps -a
@@ -171,11 +177,11 @@ jobs:
       - name: Smoke GitHub webhook proxy
         run: |
           status=$(curl -sS -o /dev/null -D /tmp/vela-webhook-get.headers \
-            -w '%{http_code}' http://127.0.0.1:8081/webhooks/github)
+            -w '%{http_code}' http://127.0.0.1:18081/webhooks/github)
           test "$status" = "405"
           tr -d '\r' < /tmp/vela-webhook-get.headers | grep -qi '^Allow: POST$'
           status=$(curl -sS -o /tmp/vela-webhook-body.json -w '%{http_code}' \
-            -X POST http://127.0.0.1:8081/webhooks/github \
+            -X POST http://127.0.0.1:18081/webhooks/github \
             -H 'Content-Type: application/json' \
             -H 'X-GitHub-Event: ping' \
             -H 'X-GitHub-Delivery: ci-smoke' \

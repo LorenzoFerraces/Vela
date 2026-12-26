@@ -5,7 +5,6 @@ import json
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TypeVar
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -21,21 +20,17 @@ from app.core.traffic.traffic_models import BackendServer, RouteInfo, RouteSpec
 from app.core.traffic.traffic_router import TrafficRouter
 from app.db.models import TrafficRouteRecord
 
-T = TypeVar("T")
 
-
-async def _run_to_completion(func: Callable[[], T]) -> T:
+async def _run_to_completion[T](func: Callable[[], T]) -> T:
     task = asyncio.create_task(asyncio.to_thread(func))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
         while not task.done():
             try:
-                await asyncio.shield(task)
+                await asyncio.wait({task})
             except asyncio.CancelledError:
                 continue
-            except Exception:
-                break
         if task.done() and not task.cancelled():
             task.exception()
         raise
@@ -77,9 +72,8 @@ class DatabaseTrafficRouter(TrafficRouter):
 
     @asynccontextmanager
     async def _locked_session(self) -> AsyncIterator[AsyncSession]:
-        async with self._lock, self._publish_lock:
-            async with self._session_factory() as session:
-                yield session
+        async with self._lock, self._publish_lock, self._session_factory() as session:
+            yield session
 
     async def _write_document(self, specs: list[RouteSpec]) -> None:
         document = _build_traefik_document(specs)

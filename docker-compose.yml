@@ -247,11 +247,11 @@ services:
       - --api.dashboard=${VELA_TRAEFIK_DASHBOARD:-false}
       - --api.insecure=${VELA_TRAEFIK_DASHBOARD:-false}
     ports:
-      - "80:80"
-      - "443:443"
+      - "${VELA_TRAEFIK_HTTP_PORT:-80}:80"
+      - "${VELA_TRAEFIK_HTTPS_PORT:-443}:443"
       # Loopback-only dashboard port; the dashboard itself is disabled unless
       # VELA_TRAEFIK_DASHBOARD=1. Never exposed on the public entrypoints.
-      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:${VELA_TRAEFIK_DASHBOARD_PORT:-8080}:8080"
     volumes:
       - traefik_dynamic:/etc/traefik/dynamic
       - ./traefik/static/spa.yaml:/etc/traefik/dynamic/spa.yaml:ro

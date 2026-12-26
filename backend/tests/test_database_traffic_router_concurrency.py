@@ -80,13 +80,13 @@ def _controlled_worker(
     release_write=None,
 ) -> None:
     async def run() -> None:
-        import app.core.traffic.database_traffic_router as router_module
         from sqlalchemy.ext.asyncio import (
             AsyncSession,
             async_sessionmaker,
             create_async_engine,
         )
 
+        import app.core.traffic.database_traffic_router as router_module
         from app.core.traffic.database_traffic_router import DatabaseTrafficRouter
         from app.core.traffic.traffic_models import BackendServer, RouteSpec
 
