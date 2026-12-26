@@ -6,7 +6,10 @@ import asyncio
 import hashlib
 import hmac
 import json
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -14,6 +17,8 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from sqlalchemy import select
+
+from app.api.routes.webhooks import PRE_SCHEDULE_CLEANUP_FAILURE
 
 from app.core.exceptions import (
     ContainerNotFoundError,
@@ -48,7 +53,7 @@ def _headers(payload: dict, event: str, delivery_id: str) -> dict[str, str]:
 
 def _stub_preview_worker(monkeypatch) -> dict[str, object]:
     """Capture the worker invoked by the webhook without running a real build."""
-    captured: dict[str, object] = {}
+    captured: dict[str, Any] = {}
 
     async def fake_token(session, project_id, **kwargs) -> str:
         return "inst-token-xyz"
@@ -56,6 +61,7 @@ def _stub_preview_worker(monkeypatch) -> dict[str, object]:
     async def fake_spawn(registry, job_id, worker, *worker_args) -> None:
         captured["worker"] = worker
         captured["args"] = worker_args
+        captured["spawn_count"] = int(captured.get("spawn_count", 0)) + 1
 
     monkeypatch.setattr("app.api.routes.webhooks.installation_token", fake_token)
     monkeypatch.setattr("app.api.routes.webhooks.spawn_deploy_worker", fake_spawn)
@@ -2104,7 +2110,7 @@ def test_sync_reconciles_case_variants_retryably_without_exact_row(
 
     second = api_client.post(
         "/webhooks/github", content=body,
-        headers=_headers(payload, "pull_request", "legacy-sync-retry-2"),
+        headers=_headers(payload, "pull_request", "legacy-sync-retry-1"),
     )
     assert second.json() == {"status": "received"}
     assert captured.get("args") is not None
@@ -2115,6 +2121,13 @@ def test_sync_reconciles_case_variants_retryably_without_exact_row(
     assert newer.repo_full_name == "ORG/REPO"
     assert newer.status == "closed"
     assert newer.closed_at is not None
+    captured.clear()
+    third = api_client.post(
+        "/webhooks/github", content=body,
+        headers=_headers(payload, "pull_request", "legacy-sync-retry-1"),
+    )
+    assert third.json() == {"status": "duplicate"}
+    assert "args" not in captured
 
 
 def test_token_failure_reconciles_legacy_case_variant_previews(
@@ -2393,3 +2406,306 @@ def test_token_failure_keeps_closed_canonical_and_open_variant_without_collision
     assert opened.closed_at is None
     assert opened.container_id == "open-container"
     assert opened.head_sha == "opensha"
+
+
+def _seed_marker_delivery(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, delivery_id: str, state: dict[str, bool],
+) -> tuple[uuid.UUID, dict, bytes, dict[str, str], dict[str, object]]:
+    project_id = uuid.uuid4()
+    captured = _stub_preview_worker(monkeypatch)
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="oldsha", container_id="old-container",
+                container_name="pr-21-oldsha",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    async def maybe_remove(container_id: str, *, force: bool = False) -> None:
+        if state["fail"]:
+            raise RuntimeError("provider down")
+
+    asyncio.run(seed())
+    monkeypatch.setattr(fake_orchestrator, "remove", maybe_remove)
+    payload, body = _pr_payload("synchronize", "newsha123", "feature")
+    headers = _headers(payload, "pull_request", delivery_id)
+    first = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert first.json() == {"status": "failed"}
+    assert "args" not in captured
+    return project_id, payload, body, headers, captured
+
+
+def test_same_id_retry_after_pre_schedule_cleanup_failure_schedules_once(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    state = {"fail": True}
+    _, _, body, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "retry-cleanup", state,
+    )
+
+    async def read_state() -> tuple[GitHubWebhookDelivery, PreviewDeploy]:
+        async with db_session_factory() as session:
+            delivery = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "retry-cleanup"
+                )
+            )).scalar_one()
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            return delivery, preview
+
+    delivery, preview = asyncio.run(read_state())
+    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+    assert delivery.error == "Preview cleanup is still pending"
+    assert preview.status == "close_pending"
+    state["fail"] = False
+    second = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert second.json() == {"status": "received"}
+    assert captured.get("args") is not None
+    assert captured.get("spawn_count") == 1
+    delivery, preview = asyncio.run(read_state())
+    assert delivery.status == "received"
+    assert delivery.error is None
+    assert preview.status == "pending"
+    assert preview.head_sha == "newsha123"
+
+
+def test_same_id_retry_token_failure_preserves_marker_and_preview_state(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    state = {"fail": True}
+    _, _, body, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "retry-token-failure", state,
+    )
+    state["fail"] = False
+
+    async def failing_token(session, project_id, **kwargs) -> str:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("app.api.routes.webhooks.installation_token", failing_token)
+    failed = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert failed.status_code == 503 and failed.json()["status"] == "failed"
+    assert "args" not in captured
+
+    async def read_failed_state() -> tuple[GitHubWebhookDelivery, PreviewDeploy]:
+        async with db_session_factory() as session:
+            delivery = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "retry-token-failure"
+                )
+            )).scalar_one()
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            return delivery, preview
+
+    delivery, preview = asyncio.run(read_failed_state())
+    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+    assert delivery.error == "Preview cleanup is still pending"
+    assert preview.status == "close_pending"
+
+    _stub_preview_worker(monkeypatch)
+    retried = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert retried.json() == {"status": "received"}
+
+
+def test_same_id_retry_is_duplicate_after_newer_build(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    state = {"fail": True}
+    project_id, _, original_body, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "old-delivery", state,
+    )
+    state["fail"] = False
+    newer_payload, newer_body = _pr_payload("synchronize", "newersha", "feature")
+    newer = api_client.post(
+        "/webhooks/github", content=newer_body,
+        headers=_headers(newer_payload, "pull_request", "newer-delivery"),
+    )
+    assert newer.json() == {"status": "received"}
+    captured.clear()
+    replayed = api_client.post(
+        "/webhooks/github", content=original_body, headers=headers
+    )
+    assert replayed.json() == {"status": "duplicate"}
+    assert "args" not in captured
+
+    async def read_preview() -> PreviewDeploy:
+        async with db_session_factory() as session:
+            return (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.project_id == project_id)
+            )).scalar_one()
+
+    preview = asyncio.run(read_preview())
+    assert preview.head_sha == "newersha"
+
+
+def test_same_id_retry_is_duplicate_after_actual_pr_closure(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    state = {"fail": True}
+    project_id, _, closed_original_body, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "closed-old", state,
+    )
+    state["fail"] = False
+    closed_payload, closed_body = _pr_payload("closed", "newsha123", "feature")
+    closed = api_client.post(
+        "/webhooks/github", content=closed_body,
+        headers=_headers(closed_payload, "pull_request", "close-delivery"),
+    )
+    assert closed.json() == {"status": "received"}
+    captured.clear()
+    replayed = api_client.post(
+        "/webhooks/github", content=closed_original_body, headers=headers
+    )
+    assert replayed.json() == {"status": "duplicate"}
+    assert "args" not in captured
+
+    async def read_preview() -> PreviewDeploy:
+        async with db_session_factory() as session:
+            return (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.project_id == project_id)
+            )).scalar_one()
+
+    preview = asyncio.run(read_preview())
+    assert preview.status == "closed"
+    assert preview.closed_at is not None
+
+
+def test_same_id_retry_rejects_changed_head_identity(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    state = {"fail": True}
+    _, _, _, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "head-identity", state,
+    )
+    state["fail"] = False
+    changed_payload, changed_body = _pr_payload("synchronize", "othersha", "feature")
+    changed_headers = _headers(changed_payload, "pull_request", "head-identity")
+    replayed = api_client.post(
+        "/webhooks/github", content=changed_body, headers=changed_headers
+    )
+    assert replayed.json() == {"status": "duplicate"}
+    assert "args" not in captured
+
+    async def read_delivery() -> GitHubWebhookDelivery:
+        async with db_session_factory() as session:
+            return (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "head-identity"
+                )
+            )).scalar_one()
+
+    delivery = asyncio.run(read_delivery())
+    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+
+
+def test_concurrent_same_id_retries_schedule_only_once(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    from app.api.routes import webhooks
+
+    state = {"fail": True}
+    _, _, body, headers, captured = _seed_marker_delivery(
+        api_client, db_session_factory, seeded_user, monkeypatch,
+        fake_orchestrator, "race-delivery", state,
+    )
+    state["fail"] = False
+    started = threading.Event()
+    release = threading.Event()
+    first_call = {"claimed": False}
+    original_enqueue = webhooks._enqueue_preview
+    call_lock = threading.Lock()
+
+    async def blocking_enqueue(*args, **kwargs):
+        with call_lock:
+            is_first = not first_call["claimed"]
+            if is_first:
+                first_call["claimed"] = True
+        if is_first:
+            started.set()
+            await asyncio.to_thread(release.wait, 5)
+        return await original_enqueue(*args, **kwargs)
+
+    monkeypatch.setattr(webhooks, "_enqueue_preview", blocking_enqueue)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(
+            api_client.post, "/webhooks/github", content=body, headers=headers
+        )
+        assert started.wait(5)
+        second = executor.submit(
+            api_client.post, "/webhooks/github", content=body, headers=headers
+        )
+        try:
+            time.sleep(0.2)
+            release.set()
+            responses = [first.result(timeout=10), second.result(timeout=10)]
+        finally:
+            release.set()
+    statuses = [response.json() for response in responses]
+    assert statuses.count({"status": "received"}) == 1
+    assert statuses.count({"status": "duplicate"}) == 1
+    assert captured.get("spawn_count") == 1
+
+
+def test_cleanup_failure_marker_only_for_pre_schedule_teardown(
+    api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    project_id = uuid.uuid4()
+    _stub_preview_worker(monkeypatch)
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def over_quota(*args, **kwargs) -> None:
+        raise TeamComputeQuotaExceededError(
+            "Team compute quota exceeded for running containers"
+        )
+
+    monkeypatch.setattr(
+        "app.api.routes.webhooks.enforce_team_compute_capacity", over_quota
+    )
+    quota_payload, quota_body = _pr_payload("opened", "quotasha", "feature")
+    quota = api_client.post(
+        "/webhooks/github", content=quota_body,
+        headers=_headers(quota_payload, "pull_request", "quota-not-retryable"),
+    )
+    assert quota.json() == {"status": "failed"}
+    closed_payload, closed_body = _pr_payload("closed", "quotasha", "feature")
+    closed = api_client.post(
+        "/webhooks/github", content=closed_body,
+        headers=_headers(closed_payload, "pull_request", "closed-not-retryable"),
+    )
+    assert closed.json() == {"status": "received"}
+
+    async def read_receipts() -> dict[str, str]:
+        async with db_session_factory() as session:
+            rows = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id.in_(
+                        ["quota-not-retryable", "closed-not-retryable"]
+                    )
+                )
+            )).scalars().all()
+            return {row.delivery_id: row.status for row in rows}
+
+    receipts = asyncio.run(read_receipts())
+    assert receipts["quota-not-retryable"] == "failed"
+    assert receipts["closed-not-retryable"] != PRE_SCHEDULE_CLEANUP_FAILURE
