@@ -18,8 +18,6 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from app.api.routes.webhooks import PRE_SCHEDULE_CLEANUP_FAILURE
-
 from app.core.exceptions import (
     ContainerNotFoundError,
     PreviewSecretForbiddenError,
@@ -2464,8 +2462,10 @@ def test_same_id_retry_after_pre_schedule_cleanup_failure_schedules_once(
             return delivery, preview
 
     delivery, preview = asyncio.run(read_state())
-    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+    assert delivery.status == "failed"
     assert delivery.error == "Preview cleanup is still pending"
+    assert delivery.retry_head_sha == "newsha123"
+    assert delivery.branch == ""
     assert preview.status == "close_pending"
     state["fail"] = False
     second = api_client.post("/webhooks/github", content=body, headers=headers)
@@ -2475,6 +2475,8 @@ def test_same_id_retry_after_pre_schedule_cleanup_failure_schedules_once(
     delivery, preview = asyncio.run(read_state())
     assert delivery.status == "received"
     assert delivery.error is None
+    assert delivery.retry_head_sha is None
+    assert delivery.branch == ""
     assert preview.status == "pending"
     assert preview.head_sha == "newsha123"
 
@@ -2511,13 +2513,20 @@ def test_same_id_retry_token_failure_preserves_marker_and_preview_state(
             return delivery, preview
 
     delivery, preview = asyncio.run(read_failed_state())
-    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+    assert delivery.status == "failed"
     assert delivery.error == "Preview cleanup is still pending"
+    assert delivery.retry_head_sha == "newsha123"
+    assert delivery.branch == ""
     assert preview.status == "close_pending"
 
     _stub_preview_worker(monkeypatch)
     retried = api_client.post("/webhooks/github", content=body, headers=headers)
     assert retried.json() == {"status": "received"}
+    delivery, preview = asyncio.run(read_failed_state())
+    assert delivery.status == "received"
+    assert delivery.error is None
+    assert delivery.retry_head_sha is None
+    assert preview.status == "pending"
 
 
 def test_same_id_retry_is_duplicate_after_newer_build(
@@ -2614,7 +2623,63 @@ def test_same_id_retry_rejects_changed_head_identity(
             )).scalar_one()
 
     delivery = asyncio.run(read_delivery())
-    assert delivery.status == PRE_SCHEDULE_CLEANUP_FAILURE
+    assert delivery.status == "failed"
+    assert delivery.retry_head_sha == "newsha123"
+    assert delivery.branch == ""
+
+
+@pytest.mark.parametrize("head_sha", ["", "a" * 65])
+def test_same_id_retry_invalid_head_sha_does_not_mark_retryable(
+    head_sha, api_client, db_session_factory, seeded_user, monkeypatch,
+    fake_orchestrator, noop_router,
+):
+    project_id = uuid.uuid4()
+    captured = _stub_preview_worker(monkeypatch)
+    _seed_webhook(db_session_factory, project_id, seeded_user.id)
+
+    async def seed() -> None:
+        async with db_session_factory() as session:
+            session.add(PreviewDeploy(
+                project_id=project_id, repo_full_name="org/repo", pr_number=21,
+                head_sha="oldsha", container_id="old-container",
+                container_name="pr-21-oldsha",
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+                status="deployed",
+            ))
+            await session.commit()
+
+    async def maybe_remove(container_id: str, *, force: bool = False) -> None:
+        raise RuntimeError("provider down")
+
+    asyncio.run(seed())
+    monkeypatch.setattr(fake_orchestrator, "remove", maybe_remove)
+    payload, body = _pr_payload("synchronize", head_sha, "feature")
+    headers = _headers(payload, "pull_request", "invalid-head-marker")
+    first = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert first.json() == {"status": "failed"}
+    assert "args" not in captured
+
+    async def read_state() -> tuple[GitHubWebhookDelivery, PreviewDeploy]:
+        async with db_session_factory() as session:
+            delivery = (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "invalid-head-marker"
+                )
+            )).scalar_one()
+            preview = (await session.execute(
+                select(PreviewDeploy).where(PreviewDeploy.pr_number == 21)
+            )).scalar_one()
+            return delivery, preview
+
+    delivery, preview = asyncio.run(read_state())
+    assert delivery.status == "failed"
+    assert delivery.error == "Preview cleanup is still pending"
+    assert delivery.retry_head_sha is None
+    assert delivery.branch == ""
+    assert preview.status == "close_pending"
+    replayed = api_client.post("/webhooks/github", content=body, headers=headers)
+    assert replayed.json() == {"status": "duplicate"}
+    assert "args" not in captured
 
 
 def test_concurrent_same_id_retries_schedule_only_once(
@@ -2665,6 +2730,20 @@ def test_concurrent_same_id_retries_schedule_only_once(
     assert statuses.count({"status": "duplicate"}) == 1
     assert captured.get("spawn_count") == 1
 
+    async def read_delivery() -> GitHubWebhookDelivery:
+        async with db_session_factory() as session:
+            return (await session.execute(
+                select(GitHubWebhookDelivery).where(
+                    GitHubWebhookDelivery.delivery_id == "race-delivery"
+                )
+            )).scalar_one()
+
+    delivery = asyncio.run(read_delivery())
+    assert delivery.status == "received"
+    assert delivery.error is None
+    assert delivery.retry_head_sha is None
+    assert delivery.branch == ""
+
 
 def test_cleanup_failure_marker_only_for_pre_schedule_teardown(
     api_client, db_session_factory, seeded_user, monkeypatch,
@@ -2695,7 +2774,7 @@ def test_cleanup_failure_marker_only_for_pre_schedule_teardown(
     )
     assert closed.json() == {"status": "received"}
 
-    async def read_receipts() -> dict[str, str]:
+    async def read_receipts() -> dict[str, GitHubWebhookDelivery]:
         async with db_session_factory() as session:
             rows = (await session.execute(
                 select(GitHubWebhookDelivery).where(
@@ -2704,8 +2783,14 @@ def test_cleanup_failure_marker_only_for_pre_schedule_teardown(
                     )
                 )
             )).scalars().all()
-            return {row.delivery_id: row.status for row in rows}
+            return {row.delivery_id: row for row in rows}
 
     receipts = asyncio.run(read_receipts())
-    assert receipts["quota-not-retryable"] == "failed"
-    assert receipts["closed-not-retryable"] != PRE_SCHEDULE_CLEANUP_FAILURE
+    assert receipts["quota-not-retryable"].status == "failed"
+    assert receipts["quota-not-retryable"].retry_head_sha is None
+    assert receipts["quota-not-retryable"].branch == ""
+    assert receipts["closed-not-retryable"].status in {"closed", "close_pending"}
+    assert receipts["closed-not-retryable"].retry_head_sha is None
+    column = GitHubWebhookDelivery.__table__.c.retry_head_sha
+    assert column.nullable
+    assert column.type.length == 64

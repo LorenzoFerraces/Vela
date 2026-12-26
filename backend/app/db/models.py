@@ -822,6 +822,7 @@ class GitHubWebhookDelivery(Base):
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow, index=True)
     sender_timestamp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_head_sha: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
 
 class PreviewDeploy(Base):

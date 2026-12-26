@@ -83,7 +83,6 @@ from app.db.models import (
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-PRE_SCHEDULE_CLEANUP_FAILURE = "pre_schedule_cleanup_failure"
 
 
 async def _commit_delivery_once(
@@ -181,7 +180,10 @@ async def github_webhook(
     ).scalar_one_or_none()
     retrying = (
         existing is not None
-        and existing.status == PRE_SCHEDULE_CLEANUP_FAILURE
+        and existing.status == "failed"
+        and head_sha != ""
+        and existing.retry_head_sha is not None
+        and existing.retry_head_sha == head_sha
         and preview_action
         and existing.event == event
         and existing.action == action
@@ -189,7 +191,6 @@ async def github_webhook(
         and normalize_repo_full_name(existing.repo_full_name or "") == repo_full_name
         and existing.pr_number == pr_number
         and existing.is_fork == is_fork
-        and (existing.branch or "") == head_sha
     )
     if existing is not None and not retrying:
         return {"status": "duplicate"}
@@ -230,9 +231,7 @@ async def github_webhook(
             project_id=project_id,
             repo_full_name=repo_full_name,
             pr_number=pr_number,
-            action=action,
             head_sha=head_sha,
-            is_fork=is_fork,
         )
         if claimed is None:
             return {"status": "duplicate"}
@@ -244,7 +243,7 @@ async def github_webhook(
             repo_full_name=repo_full_name,
             event=event,
             action=action,
-            branch=head_sha if preview_action else branch,
+            branch=branch,
             pr_number=pr_number,
             is_fork=is_fork,
             status="received",
@@ -393,6 +392,7 @@ async def _lock_matching_preview_rows(
         )
         .order_by(PreviewDeploy.created_at, PreviewDeploy.id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )).scalars().all())
 
 
@@ -403,86 +403,59 @@ async def _claim_pre_schedule_retry(
     project_id: uuid.UUID,
     repo_full_name: str,
     pr_number: int,
-    action: str | None,
-    head_sha: str | None = None,
-    is_fork: bool | None = None,
+    head_sha: str,
 ) -> GitHubWebhookDelivery | None:
-    """Atomically claim a persisted pre-schedule cleanup failure for one retry."""
+    """Atomically claim a failed pre-schedule cleanup receipt for one retry."""
+    await _lock_matching_preview_rows(session, project_id, repo_full_name, pr_number)
     existing = (await session.execute(
         select(GitHubWebhookDelivery)
         .where(GitHubWebhookDelivery.id == existing_id)
-        .with_for_update()
         .execution_options(populate_existing=True)
     )).scalar_one_or_none()
-    if existing is None or existing.status != PRE_SCHEDULE_CLEANUP_FAILURE:
-        return None
-    if (
-        existing.event != "pull_request"
-        or existing.project_id != project_id
-        or existing.pr_number != pr_number
-        or existing.action != action
-    ):
+    if existing is None:
         return None
     normalized_repo = normalize_repo_full_name(repo_full_name)
-    if normalize_repo_full_name(existing.repo_full_name or "") != normalized_repo:
-        return None
-    if head_sha is not None and (existing.branch or "") != head_sha:
-        return None
-    if is_fork is not None and existing.is_fork != is_fork:
-        return None
-    await _lock_matching_preview_rows(session, project_id, repo_full_name, pr_number)
-    newer = (await session.execute(
+    other = (await session.execute(
         select(GitHubWebhookDelivery.id).where(
             GitHubWebhookDelivery.id != existing.id,
-            GitHubWebhookDelivery.project_id == project_id,
             normalized_repo_expression(GitHubWebhookDelivery.repo_full_name)  # type: ignore[arg-type]
             == normalized_repo,
             GitHubWebhookDelivery.pr_number == pr_number,
-            GitHubWebhookDelivery.event == "pull_request",
-            GitHubWebhookDelivery.action.in_(("opened", "synchronize", "reopened")),
+            GitHubWebhookDelivery.received_at >= existing.received_at,
             or_(
-                GitHubWebhookDelivery.received_at > existing.received_at,
                 and_(
-                    GitHubWebhookDelivery.received_at == existing.received_at,
-                    GitHubWebhookDelivery.id > existing.id,
+                    GitHubWebhookDelivery.project_id == project_id,
+                    GitHubWebhookDelivery.event == "pull_request",
+                    GitHubWebhookDelivery.action.in_(
+                        ("opened", "synchronize", "reopened")
+                    ),
+                ),
+                and_(
+                    GitHubWebhookDelivery.event == "pull_request",
+                    GitHubWebhookDelivery.action == "closed",
                 ),
             ),
         ).limit(1)
     )).scalar_one_or_none()
-    if newer is not None:
-        return None
-    closed = (await session.execute(
-        select(GitHubWebhookDelivery.id).where(
-            GitHubWebhookDelivery.id != existing.id,
-            GitHubWebhookDelivery.event == "pull_request",
-            GitHubWebhookDelivery.action == "closed",
-            normalized_repo_expression(GitHubWebhookDelivery.repo_full_name)  # type: ignore[arg-type]
-            == normalized_repo,
-            GitHubWebhookDelivery.pr_number == pr_number,
-            or_(
-                GitHubWebhookDelivery.received_at > existing.received_at,
-                and_(
-                    GitHubWebhookDelivery.received_at == existing.received_at,
-                    GitHubWebhookDelivery.id > existing.id,
-                ),
-            ),
-        ).limit(1)
-    )).scalar_one_or_none()
-    if closed is not None:
+    if other is not None:
         return None
     claimed = await session.execute(
         update(GitHubWebhookDelivery)
         .where(
             GitHubWebhookDelivery.id == existing.id,
-            GitHubWebhookDelivery.status == PRE_SCHEDULE_CLEANUP_FAILURE,
+            GitHubWebhookDelivery.status == "failed",
+            GitHubWebhookDelivery.retry_head_sha.is_not(None),
+            GitHubWebhookDelivery.retry_head_sha == head_sha,
         )
-        .values(status="received", error=None)
+        .values(status="received", error=None, retry_head_sha=None)
+        .returning(GitHubWebhookDelivery.id)
         .execution_options(synchronize_session=False)
     )
-    if getattr(claimed, "rowcount", 0) != 1:
+    if claimed.scalar_one_or_none() is None:
         return None
     existing.status = "received"
     existing.error = None
+    existing.retry_head_sha = None
     return existing
 
 
@@ -599,8 +572,9 @@ async def _enqueue_preview(
     ):
         cleanup_ok = False
     if not cleanup_ok:
-        delivery.status = PRE_SCHEDULE_CLEANUP_FAILURE
+        delivery.status = "failed"
         delivery.error = "Preview cleanup is still pending"
+        delivery.retry_head_sha = head_sha if 0 < len(head_sha) <= 64 else None
         await session.commit()
         return False
     if row is None:
