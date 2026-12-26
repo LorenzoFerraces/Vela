@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import errno
 import json
 import multiprocessing
+import os
+import sys
 import threading
-import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import uuid4
 
@@ -117,15 +121,33 @@ async def _file_router(tmp_path: Path) -> tuple[AsyncEngine, DatabaseTrafficRout
     )
 
 
-def _run_blocked_child(
+def _hold_os_lock(path: Path) -> int:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+def _lock_path(router: DatabaseTrafficRouter) -> Path:
+    return router.traefik_dynamic_file.with_name(
+        router.traefik_dynamic_file.name + ".lock"
+    )
+
+
+async def _run_blocked_child(
     tmp_path: Path,
     router: DatabaseTrafficRouter,
     ops: list[tuple[str, str]],
 ) -> None:
     db_path = tmp_path / "traffic.sqlite3"
-    lock_path = router.traefik_dynamic_file.with_name(
-        router.traefik_dynamic_file.name + ".lock"
-    )
     context = multiprocessing.get_context("spawn")
     started = context.Event()
     process = context.Process(
@@ -133,10 +155,10 @@ def _run_blocked_child(
         args=(str(db_path), str(router.traefik_dynamic_file), ops, started),
     )
     try:
-        with InterProcessFileLock(lock_path):
+        async with InterProcessFileLock(_lock_path(router)):
             process.start()
             assert started.wait(timeout=15)
-            time.sleep(0.5)
+            await asyncio.sleep(0.5)
             assert process.is_alive()
         process.join(timeout=30)
         assert process.exitcode == 0
@@ -173,7 +195,7 @@ async def test_cross_process_lock_blocks_second_writer_until_release(
     engine, router = await _file_router(tmp_path)
     try:
         await router.upsert_route(_named_spec("existing"))
-        _run_blocked_child(tmp_path, router, [("upsert", "child-route")])
+        await _run_blocked_child(tmp_path, router, [("upsert", "child-route")])
         assert _published_hosts(router.traefik_dynamic_file) == {
             "existing.example",
             "child-route.example",
@@ -190,7 +212,7 @@ async def test_cross_process_lock_blocks_removal_until_release(
     try:
         await router.upsert_route(_named_spec("keep"))
         await router.upsert_route(_named_spec("removed"))
-        _run_blocked_child(tmp_path, router, [("delete", "removed")])
+        await _run_blocked_child(tmp_path, router, [("delete", "removed")])
         assert _published_hosts(router.traefik_dynamic_file) == {"keep.example"}
     finally:
         await engine.dispose()
@@ -237,28 +259,29 @@ async def test_cancelled_upsert_waits_for_publication_before_releasing_lock(
 
 
 @pytest.mark.asyncio
-async def test_cancelled_acquire_releases_lock_after_acquire_finishes(
-    router, db_session_factory, monkeypatch
+async def test_cancelled_waiter_exits_before_holder_releases_lock(
+    router, db_session_factory
 ) -> None:
-    acquire_started = threading.Event()
-    allow_acquire = threading.Event()
-    original_acquire = router._publish_lock.acquire
-
-    def delayed_acquire() -> None:
-        acquire_started.set()
-        assert allow_acquire.wait(timeout=10)
-        original_acquire()
-
-    monkeypatch.setattr(router._publish_lock, "acquire", delayed_acquire)
+    holder_fd = _hold_os_lock(_lock_path(router))
     task = asyncio.create_task(router.upsert_route(_spec("cancelled.example")))
-    assert await asyncio.to_thread(acquire_started.wait, 10)
-    task.cancel()
-    await asyncio.sleep(0.05)
-    assert not task.done()
-    allow_acquire.set()
-    with pytest.raises(asyncio.CancelledError):
-        await task
+    try:
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        os.close(holder_fd)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+        if task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                task.result()
 
+    assert await router.list_routes() == []
     second_router = DatabaseTrafficRouter(
         session_factory=db_session_factory,
         traefik_dynamic_file=router.traefik_dynamic_file,
@@ -266,6 +289,141 @@ async def test_cancelled_acquire_releases_lock_after_acquire_finishes(
     second_spec = _spec("second.example")
     await asyncio.wait_for(second_router.upsert_route(second_spec), timeout=5)
     assert _published_hosts(router.traefik_dynamic_file) == {"second.example"}
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_publish_lock_does_not_occupy_thread_pool(
+    router,
+) -> None:
+    loop = asyncio.get_running_loop()
+    previous_executor = getattr(loop, "_default_executor", None)
+    executor = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(executor)
+    holder_fd = _hold_os_lock(_lock_path(router))
+    task = asyncio.create_task(router.upsert_route(_spec("waiter.example")))
+    try:
+        await asyncio.sleep(0.1)
+        assert not task.done()
+        result = await asyncio.wait_for(
+            asyncio.to_thread(lambda: "available"), timeout=1.0
+        )
+        assert result == "available"
+        task.cancel()
+        done, _ = await asyncio.wait({task}, timeout=1.0)
+        assert task in done
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+        os.close(holder_fd)
+        if not task.done():
+            await asyncio.wait({task}, timeout=5)
+        if task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                task.result()
+        executor.shutdown(wait=True)
+        if previous_executor is not None:
+            loop.set_default_executor(previous_executor)
+        else:
+            loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+
+
+@pytest.mark.asyncio
+async def test_publish_lock_propagates_non_contention_error(
+    router, monkeypatch
+) -> None:
+    calls = 0
+    with monkeypatch.context() as patch:
+        if sys.platform == "win32":
+            import msvcrt
+
+            original_locking = msvcrt.locking
+
+            def fake_locking(fd: int, mode: int, nbytes: int) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError(errno.EIO, "simulated lock failure")
+                original_locking(fd, mode, nbytes)
+
+            patch.setattr(msvcrt, "locking", fake_locking)
+        else:
+            import fcntl
+
+            original_flock = fcntl.flock
+
+            def fake_flock(fd: int, operation: int) -> None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError(errno.EIO, "simulated lock failure")
+                original_flock(fd, operation)
+
+            patch.setattr(fcntl, "flock", fake_flock)
+
+        with pytest.raises(OSError, match="simulated lock failure"):
+            await asyncio.wait_for(
+                router.upsert_route(_spec("error.example")), timeout=5
+            )
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_waits_for_publication_before_releasing_lock(
+    router, db_session_factory, monkeypatch
+) -> None:
+    original_write = database_router_module._atomic_write_bytes
+    write_started = threading.Event()
+    release_write = threading.Event()
+    write_finished = threading.Event()
+    first_write = True
+
+    def delayed_write(target: Path, data: bytes) -> None:
+        nonlocal first_write
+        if first_write:
+            first_write = False
+            try:
+                write_started.set()
+                assert release_write.wait(timeout=10)
+                original_write(target, data)
+            finally:
+                write_finished.set()
+            return
+        original_write(target, data)
+
+    monkeypatch.setattr(database_router_module, "_atomic_write_bytes", delayed_write)
+    task = asyncio.create_task(router.upsert_route(_spec("first.example")))
+    try:
+        assert await asyncio.to_thread(write_started.wait, 10)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await asyncio.sleep(0.05)
+        assert not task.done()
+        release_write.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release_write.set()
+        await asyncio.to_thread(write_finished.wait, 10)
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task}, timeout=5)
+        if task.done():
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                task.result()
+
+    second_router = DatabaseTrafficRouter(
+        session_factory=db_session_factory,
+        traefik_dynamic_file=router.traefik_dynamic_file,
+    )
+    second_spec = _spec("second.example")
+    await asyncio.wait_for(second_router.upsert_route(second_spec), timeout=5)
+    assert _published_hosts(router.traefik_dynamic_file) == {
+        "first.example",
+        "second.example",
+    }
 
 
 @pytest.mark.asyncio

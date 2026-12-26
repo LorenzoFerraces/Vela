@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import TypeVar
 
@@ -28,10 +29,15 @@ async def _run_to_completion(func: Callable[[], T]) -> T:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        try:
-            await task
-        except Exception:
-            pass
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if task.done() and not task.cancelled():
+            task.exception()
         raise
 
 
@@ -69,12 +75,11 @@ class DatabaseTrafficRouter(TrafficRouter):
             for row in rows
         ]
 
-    async def _acquire_publish_lock(self) -> None:
-        try:
-            await _run_to_completion(lambda: self._publish_lock.acquire())
-        except asyncio.CancelledError:
-            await _run_to_completion(lambda: self._publish_lock.release())
-            raise
+    @asynccontextmanager
+    async def _locked_session(self) -> AsyncIterator[AsyncSession]:
+        async with self._lock, self._publish_lock:
+            async with self._session_factory() as session:
+                yield session
 
     async def _write_document(self, specs: list[RouteSpec]) -> None:
         document = _build_traefik_document(specs)
@@ -86,51 +91,40 @@ class DatabaseTrafficRouter(TrafficRouter):
             _reload_traefik_container_sighup(self._reload_container)
 
     async def upsert_route(self, spec: RouteSpec) -> RouteInfo:
-        async with self._lock:
-            await self._acquire_publish_lock()
-            try:
-                async with self._session_factory() as session:
-                    record = await session.get(TrafficRouteRecord, spec.route_id)
-                    if record is None:
-                        session.add(
-                            TrafficRouteRecord(
-                                route_id=spec.route_id,
-                                host=spec.host,
-                                path_prefix=spec.path_prefix,
-                                backend_servers=[
-                                    server.model_dump()
-                                    for server in spec.backend_servers
-                                ],
-                                tls_enabled=spec.tls_enabled,
-                                entrypoints=spec.entrypoints,
-                            )
-                        )
-                    else:
-                        record.host, record.path_prefix = spec.host, spec.path_prefix
-                        record.backend_servers = [
+        async with self._locked_session() as session:
+            record = await session.get(TrafficRouteRecord, spec.route_id)
+            if record is None:
+                session.add(
+                    TrafficRouteRecord(
+                        route_id=spec.route_id,
+                        host=spec.host,
+                        path_prefix=spec.path_prefix,
+                        backend_servers=[
                             server.model_dump() for server in spec.backend_servers
-                        ]
-                        record.tls_enabled = spec.tls_enabled
-                        record.entrypoints = spec.entrypoints
-                    await session.commit()
-                    await self._write_document(await self._all_specs(session))
-            finally:
-                await _run_to_completion(lambda: self._publish_lock.release())
+                        ],
+                        tls_enabled=spec.tls_enabled,
+                        entrypoints=spec.entrypoints,
+                    )
+                )
+            else:
+                record.host, record.path_prefix = spec.host, spec.path_prefix
+                record.backend_servers = [
+                    server.model_dump() for server in spec.backend_servers
+                ]
+                record.tls_enabled = spec.tls_enabled
+                record.entrypoints = spec.entrypoints
+            await session.commit()
+            await self._write_document(await self._all_specs(session))
         return RouteInfo.from_spec(spec)
 
     async def remove_route(self, route_id: str) -> None:
-        async with self._lock:
-            await self._acquire_publish_lock()
-            try:
-                async with self._session_factory() as session:
-                    record = await session.get(TrafficRouteRecord, route_id)
-                    if record is None:
-                        raise RouteNotFoundError(f"Route {route_id} not found")
-                    await session.delete(record)
-                    await session.commit()
-                    await self._write_document(await self._all_specs(session))
-            finally:
-                await _run_to_completion(lambda: self._publish_lock.release())
+        async with self._locked_session() as session:
+            record = await session.get(TrafficRouteRecord, route_id)
+            if record is None:
+                raise RouteNotFoundError(f"Route {route_id} not found")
+            await session.delete(record)
+            await session.commit()
+            await self._write_document(await self._all_specs(session))
 
     async def get_route(self, route_id: str) -> RouteInfo:
         async with self._session_factory() as session:
