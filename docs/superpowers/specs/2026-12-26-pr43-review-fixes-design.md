@@ -10,24 +10,32 @@ continuous. Commit each fix separately. Do not push or merge to GitHub.
 
 ## Findings to address
 
-1. **Same-ID webhook retry.** Permit retry for the same GitHub ID only when a
-   cleaned-up pre-scheduling teardown failure left no delivery or build. It must
-   be safe under concurrent redelivery: never replay a newer or closed build,
-   and never reschedule an already scheduled delivery.
+1. **Same-ID webhook retry.** A failed preview replacement leaves a committed
+   receipt but no worker. Allow same-ID retry after cleanup only for this
+   pre-scheduling teardown failure. Preserve deduplication for scheduled
+   deliveries, concurrent retries, and stale retries after a newer build or
+   actual PR closure. Distinguish cleanup of the previous build from actual PR
+   closure.
 2. **Manual revoke visibility.** Persist manual revocation and expose
    `close_pending` until cleanup actually completes, then refresh the state to
    `closed`.
 3. **Dry-run redaction.** Redact literal environment values across old/new
    values and every field, including `config`. Retain safe references so the
-   diff remains meaningful. Exact projected limits remain allowed, with hourly
-   accounting preserved.
-4. **Worker liveness.** Persist worker heartbeats. Add a migration and recover
+   diff remains meaningful.
+4. **Compute quota limits.** Permit projected running containers, CPU, and
+   memory equal to the limit and block projections above it. The first
+   container under the limit succeeds. Preserve the hourly deploy boundary and
+   quota reporting.
+5. **Worker liveness.** Persist worker heartbeats. Add a migration and recover
    jobs abandoned by dead workers, protecting healthy long-running jobs across
    multiple replicas.
-5. **Traffic-router file publication.** Serialize shared file publication for
+6. **Traffic-router file publication.** Serialize shared file publication for
    the database traffic router across processes, including updates and deletion.
-6. **CI health.** Fix Ruff and all remaining CI failures. Isolate CI host ports
-   without changing production defaults.
+
+## CI
+
+Fix Ruff and all remaining CI failures. Isolate CI host ports without changing
+production defaults.
 
 ## Verification
 
