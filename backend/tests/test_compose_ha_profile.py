@@ -90,3 +90,37 @@ def test_ha_services_share_api_runtime_env() -> None:
             environment["VELA_TRAEFIK_DYNAMIC_FILE"]
             == "/etc/traefik/dynamic/traefik-http.yml"
         )
+
+
+def test_ha_services_receive_required_secrets_like_api() -> None:
+    services = _compose()["services"]
+    api = services["api"]
+    for name in ("api-ha", "scheduler"):
+        service = services[name]
+        environment = service["environment"]
+        assert (
+            environment["VELA_AUTH_SECRET"]
+            == api["environment"]["VELA_AUTH_SECRET"]
+            == "${VELA_AUTH_SECRET:-}"
+        )
+        assert (
+            environment["VELA_TOKEN_ENCRYPTION_KEY"]
+            == api["environment"]["VELA_TOKEN_ENCRYPTION_KEY"]
+            == "${VELA_TOKEN_ENCRYPTION_KEY:-}"
+        )
+        assert service["env_file"] == api["env_file"] == [
+            {"path": ".env", "required": False}
+        ]
+
+
+def test_ha_services_pass_through_traffic_router_with_noop_default() -> None:
+    services = _compose()["services"]
+    for name in ("api-ha", "scheduler"):
+        service = services[name]
+        environment = service["environment"]
+        assert environment["VELA_TRAFFIC_ROUTER"] == "${VELA_TRAFFIC_ROUTER:-noop}"
+        assert (
+            environment["VELA_TRAEFIK_DYNAMIC_FILE"]
+            == "/etc/traefik/dynamic/traefik-http.yml"
+        )
+        assert "traefik_dynamic:/etc/traefik/dynamic" in service["volumes"]
